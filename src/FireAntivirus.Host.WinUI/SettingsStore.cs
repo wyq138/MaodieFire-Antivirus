@@ -42,6 +42,9 @@ namespace FireAntivirus.Host.WinUI
             /// <summary>自动沙箱验证：未签名可疑文件在 Sandboxie 中运行 60 秒行为分析，确认恶意才报（降误报）。</summary>
             public bool AutoSandboxEnabled { get; set; } = true;
 
+            /// <summary>AI 智能检测总开关（EMBER V3 树集成 + 四模型 ML 集成）。默认开=自动保底；实时防护与手动扫描共用。</summary>
+            public bool AiDetectionEnabled { get; set; } = true;
+
             /// <summary>AMSI 脚本内容扫描（调用系统 amsi.dll，脚本检测的独立强证据源）。</summary>
             public bool AmsiEnabled { get; set; } = true;
 
@@ -82,6 +85,23 @@ namespace FireAntivirus.Host.WinUI
 
             public bool EtwEnabled { get; set; } = true;
             public bool WfpBlockEnabled { get; set; } = true;
+
+            // ---- 样本/漏洞上报（SMTP）配置：仅存本机 ProgramData\FireAntivirus\Settings\app_settings.json ----
+            // 默认全空 = 未配置；用户在「样本上报」页填写或由安装时本机播种，绝不硬编码进源码/入库。
+            /// <summary>SMTP 服务器主机（如 smtp.qq.com）。</summary>
+            public string ReportSmtpHost { get; set; } = "";
+            /// <summary>SMTP 端口（SSL 465 / STARTTLS 587）。</summary>
+            public int ReportSmtpPort { get; set; } = 465;
+            /// <summary>是否用 SSL（465=true，587=false 走 STARTTLS）。</summary>
+            public bool ReportSmtpUseSsl { get; set; } = true;
+            /// <summary>发件邮箱。</summary>
+            public string ReportFromEmail { get; set; } = "";
+            /// <summary>发件邮箱授权码/密码（仅本机配置，不入库）。</summary>
+            public string ReportSmtpPassword { get; set; } = "";
+            /// <summary>收件邮箱（默认与发件相同，自发自收）。</summary>
+            public string ReportToEmail { get; set; } = "";
+            /// <summary>上报功能总开关。</summary>
+            public bool ReportEnabled { get; set; } = true;
 
             // 注意：VirusTotal 密钥为开发商内嵌（AntivirusEngine.DefaultVtKey，分段存储），
             // 不落设置文件、不在 UI 回填展示——这是发布给用户的软件，密钥不能暴露给终端用户。

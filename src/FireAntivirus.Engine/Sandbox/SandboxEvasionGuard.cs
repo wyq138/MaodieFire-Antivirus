@@ -71,7 +71,14 @@ namespace FireAntivirus.Engine.Sandbox
             new MarkerGroup { Category = "沙箱主机名/用户名", Weight = 30, MaxHits = 2,
                 Markers = new[] { "sandbox", "malware", "cuckoo", "analysis", "virus", "sample", "testpc", "john", "wdagutilityaccount" } },
             new MarkerGroup { Category = "分析工具痕迹", Weight = 35, MaxHits = 2,
-                Markers = new[] { "x64dbg", "ollydbg", "windbg", "ida64", "idaq", "procmon", "processhacker", "wireshark", "fiddler", "cheatengine" } }
+                Markers = new[] { "x64dbg", "ollydbg", "windbg", "ida64", "idaq", "procmon", "processhacker", "wireshark", "fiddler", "cheatengine" } },
+            // 加固：补充现代反分析的真实导入/API 名与 WMI 反分析类，覆盖仅检测明文字符串时的盲区。
+            new MarkerGroup { Category = "反分析 API 组合", Weight = 30, MaxHits = 2,
+                Markers = new[] { "ntqueryinformationprocess", "ntqueryobject", "ntsetinformationthread", "ntclose", "hwnd_broadcast", "kernel32.isdebuggerpresent", "kernel32.gettickcount", "checkforremote debugger" } },
+            new MarkerGroup { Category = "反分析 WMI/注册表项", Weight = 25, MaxHits = 2,
+                Markers = new[] { "win32_process", "win32_service", "select * from win32", "sandboxie_start", "sbiedll.dll", "vmware tools", "vboxguest" } },
+            new MarkerGroup { Category = "延时规避组合", Weight = 20, MaxHits = 2,
+                Markers = new[] { "sleep(1000", "sleep(5000", "sleep(10000", "thread.sleep", "nanosleep", "sleep_ex" } }
         };
 
         /// <summary>静态分析：返回反沙箱评分与运行时策略。文件不可读时返回 None（不臆断）。</summary>

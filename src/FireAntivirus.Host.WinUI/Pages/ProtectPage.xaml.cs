@@ -237,8 +237,19 @@ namespace FireAntivirus.Host.WinUI.Pages
             }
             else
             {
-                kernelCard.Children.Add(UiKit.Row("\uE7EE", "分区表 / UEFI / 内核防护",
-                    "需要内核驱动组件。检测到 FireAntivirusKrn 驱动未安装，安装后三项防护即可用。", null));
+                // 如实展示自动加载失败的真实原因（红色告警），不再让用户误以为防护已生效
+                string failDetail = string.IsNullOrEmpty(FireAntivirus.Engine.Kernel.KernelProtectionInterface.AutoDetail)
+                    ? "检测到 FireAntivirusKrn 驱动未加载。内核级防护当前未生效，实时防护已降级为用户态监控。"
+                    : FireAntivirus.Engine.Kernel.KernelProtectionInterface.AutoDetail;
+                var warnRow = UiKit.Row("\uE7EE", "内核防护未生效（红色告警）", failDetail, null);
+                kernelCard.Children.Add(warnRow);
+                // 红色告警强调（复用 UiKit 现成的 Danger 画刷）
+                try
+                {
+                    foreach (var child in warnRow.Children)
+                        if (child is Microsoft.UI.Xaml.Controls.TextBlock tb) tb.Foreground = UiKit.Danger;
+                }
+                catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
 
                 var installBtn = UiKit.Primary("安装内核驱动（需管理员）");
                 installBtn.Click += async (_, _) =>

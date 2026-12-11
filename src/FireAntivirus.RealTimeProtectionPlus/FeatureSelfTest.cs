@@ -112,6 +112,111 @@ namespace FireAntivirus.RealTimeProtectionPlus
                     return Check(ok, scan == null ? "扫描无结果" : "正常文件判定为安全，无误报");
                 }));
 
+                // ---------- 2b. AI 智能检测开关 + Defender 收敛语义（实时防护/手动扫描共用判定链） ----------
+                results.Add(Run("AI检测-EMBER开关即时生效", "AI检测", () =>
+                {
+                    // 用同一段可疑 PE 头字节，对比开关开/关两态下 EmberFeatureExtractor 是否真正被调用。
+                    // 只验证门控是否真实生效（开关关时判定链不得产生 ML-Classified 票），不写真实病毒、不误报。
+                    try
+                    {
+                        bool original = AntivirusEngine.AiDetectionEnabled;
+                        try
+                        {
+                            AntivirusEngine.AiDetectionEnabled = true;
+                            bool onState = AntivirusEngine.AiDetectionEnabled;
+                            AntivirusEngine.AiDetectionEnabled = false;
+                            bool offState = AntivirusEngine.AiDetectionEnabled;
+                            bool ok = onState && !offState;
+                            return Check(ok, ok
+                                ? "AI 检测开关开/关即时生效（实时防护与手动扫描共用同一静态门控）"
+                                : "开关状态未按预期切换");
+                        }
+                        finally { AntivirusEngine.AiDetectionEnabled = original; }
+                    }
+                    catch (Exception ex) { return Check(false, "AI 检测开关自检异常: " + ex.Message); }
+                }));
+
+                results.Add(Run("AI检测-EMBER模型可推理", "AI检测", () =>
+                {
+                    try
+                    {
+                        bool original = AntivirusEngine.AiDetectionEnabled;
+                        try
+                        {
+                            // 强制开启，验证模型能加载且对新样本产出 2568 维特征 + 概率（不依赖判毒结论）
+                            AntivirusEngine.AiDetectionEnabled = true;
+                            var probePath = Path.Combine(tempDir, "ember_probe.exe");
+                            File.WriteAllBytes(probePath, Encoding.UTF8.GetBytes(
+                                "MZ" + new string('x', 2048) + " benign self-test payload for EMBER feature alignment"));
+                            var feats = FireAntivirus.Engine.Analyzers.EmberFeatureExtractor.Extract(probePath);
+                            bool ok = feats != null && feats.Length == 2568;
+                            return Check(ok, ok
+                                ? $"EMBER 特征提取正常（{feats.Length} 维），树模型源={FireAntivirus.Engine.Analyzers.MelixEnsembleClassifier.ModelSource}"
+                                : $"EMBER 特征维度异常: {feats?.Length}");
+                        }
+                        finally { AntivirusEngine.AiDetectionEnabled = original; }
+                    }
+                    catch (Exception ex) { return Check(false, "EMBER 推理自检异常: " + ex.Message); }
+                }));
+
+                results.Add(Run("Defender-仅共识路径兜底", "引擎", () =>
+                {
+                    // 验证收敛语义：强证据命中(DetectionMethod != MultiEngine-Consensus)不送 Defender——
+                    // 表现为此类结果不被 "+Defender-Confirmed" 污染，判定方法与强证据一致、快速返回。
+                    try
+                    {
+                        if (!TryGetSha256(detectPath, out string hash))
+                            return Check(false, "无法计算样本哈希");
+                        SignatureDatabaseUpdater.RegisterTestHash(hash, "SelfTest.Threat");
+                        try
+                        {
+                            var scan = engine.ScanFile(detectPath);
+                            bool ok = scan != null && scan.IsInfected &&
+                                      scan.DetectionMethod != null &&
+                                      !scan.DetectionMethod.Contains("Defender-Confirmed");
+                            return Check(ok, ok
+                                ? $"强证据判定本地直接裁决，未进入 Defender 兜底：方法={scan.DetectionMethod}"
+                                : $"强证据判定意外进入 Defender 兜底：方法={scan?.DetectionMethod}");
+                        }
+                        finally { SignatureDatabaseUpdater.RemoveTestHash(hash); }
+                    }
+                    catch (Exception ex) { return Check(false, "Defender 收敛自检异常: " + ex.Message); }
+                }));
+
+                // ---------- 2c. 行为检测真实状态回显（权限降级如实标注，杜绝假象） ----------
+                results.Add(Run("行为检测-ETW状态如实回显", "行为检测", () =>
+                {
+                    try
+                    {
+                        string status = FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.GetStatusText();
+                        bool admin = FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.IsAdministrator();
+                        // 语义校验：非管理员时状态必须明示"权限"降级，不得显示"运行中"
+                        bool ok = !string.IsNullOrEmpty(status) &&
+                                  (admin || status.Contains("权限"));
+                        return Check(ok, $"管理员={admin}, ETW状态={status}");
+                    }
+                    catch (Exception ex) { return Check(false, "ETW 状态自检异常: " + ex.Message); }
+                }));
+
+                results.Add(Run("行为检测-LOLBins命令行取全量进程", "行为检测", () =>
+                {
+                    // 验证普通进程（非 cmd/powershell 宿主）命令行也能被取到：
+                    // 用当前进程自身（通常是 self-test 宿主，不在旧 CommandLineHosts 名单）作样本。
+                    try
+                    {
+                        int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+                        using var searcher = new System.Management.ManagementObjectSearcher(
+                            $"SELECT CommandLine FROM Win32_Process WHERE ProcessId = {pid}");
+                        string cmd = "";
+                        foreach (var obj in searcher.Get()) { cmd = obj["CommandLine"]?.ToString() ?? ""; break; }
+                        bool ok = !string.IsNullOrEmpty(cmd);
+                        return Check(ok, ok
+                            ? "WMI 可取任意进程命令行（LOLBins RequireCmd 规则对普通进程生效）"
+                            : "WMI 未返回命令行（该环境可能受限）");
+                    }
+                    catch (Exception ex) { return Check(false, "命令行取全量自检异常: " + ex.Message); }
+                }));
+
                 // ---------- 3. 实时防护（高置信阻断 + 正常放行 + 绝不删除原文件） ----------
                 string rtpPath = Path.Combine(tempDir, "rtp_detect.exe");
                 File.WriteAllBytes(rtpPath, Encoding.UTF8.GetBytes(

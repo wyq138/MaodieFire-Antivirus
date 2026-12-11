@@ -95,17 +95,22 @@ namespace FireAntivirus.Engine
 
         private static async Task ScanBatchAsync(List<string> batch)
         {
-            string clamscan = FindClamScan();
-            if (string.IsNullOrEmpty(clamscan)) return; // 未分发 ClamAV：队列自然丢弃，引擎其余层照常工作
-
-            string dbPath = Path.Combine(Path.GetDirectoryName(clamscan), "db");
-            if (!Directory.Exists(dbPath))
-                dbPath = Path.Combine(Path.GetDirectoryName(clamscan), "database");
+            // 离线检出根本：必须解析到"带完整 CVD 病毒库"的引擎目录。
+            // 旧逻辑只认 clamscan.exe 同级 db —— 若分发目录 db 为空（如 publish/ClamAV/db），
+            // clamscan 因无库直接零检出，断网时clamAV这道最强证据彻底失效。
+            if (!ResolveEngine(out string clamscan, out string dbPath)) return;
+            if (string.IsNullOrEmpty(dbPath))
+            {
+                FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Warning,
+                    "ClamAV 本地病毒库缺失（未找到 main.cvd/daily.cvd），离线查杀能力不可用");
+                return;
+            }
 
             var psi = new ProcessStartInfo
             {
                 FileName = clamscan,
-                Arguments = $"--database=\"{dbPath}\" --no-summary {string.Join(" ", batch.Select(Quote))}",
+                // 抗误报：关闭 PUA 检测（破解器/广告软件/远程工具等合法软件是 ClamAV 误报重灾区）
+                Arguments = $"--database=\"{dbPath}\" --detect-pua=no --no-summary {string.Join(" ", batch.Select(Quote))}",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -168,27 +173,83 @@ namespace FireAntivirus.Engine
 
         private static string Quote(string p) => "\"" + p + "\"";
 
-        /// <summary>定位随程序分发的 clamscan.exe（与 freshclam 同目录约定）。</summary>
-        private static string FindClamScan()
+        /// <summary>
+        /// 解析 ClamAV 引擎与本地病毒库：遍历所有候选目录，优先选"同时具备 clamscan.exe 与
+        /// 完整 CVD 病毒库(main.cvd/daily.cvd)"的目录。杜绝选中空库目录导致离线零检出。
+        /// </summary>
+        internal static bool ResolveEngine(out string clamscanExe, out string dbDir)
         {
+            clamscanExe = null;
+            dbDir = null;
             try
             {
                 string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                if (string.IsNullOrEmpty(baseDir))
+                    baseDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
+
                 string[] candidates =
                 {
                     Path.Combine(baseDir, "ClamAV"),
                     Path.Combine(baseDir, "clamav"),
                     Path.Combine(baseDir, "FireAntivirus.ClamAV", "ClamAV"),
                     Path.Combine(baseDir, "..", "ClamAV"),
+                    Path.Combine(Directory.GetCurrentDirectory(), "ClamAV"),
                 };
+
+                string fallbackExe = null;   // 有引擎但无库时的兜底
                 foreach (var c in candidates)
                 {
-                    var full = Path.GetFullPath(c);
-                    if (File.Exists(Path.Combine(full, "clamscan.exe"))) return Path.Combine(full, "clamscan.exe");
+                    string full;
+                    try { full = Path.GetFullPath(c); } catch { continue; }
+                    string exe = Path.Combine(full, "clamscan.exe");
+                    if (!File.Exists(exe)) continue;
+
+                    foreach (var sub in new[] { "db", "database" })
+                    {
+                        string d = Path.Combine(full, sub);
+                        if (!Directory.Exists(d)) continue;
+                        bool hasCvd = File.Exists(Path.Combine(d, "main.cvd")) ||
+                                      File.Exists(Path.Combine(d, "daily.cvd"));
+                        if (hasCvd)
+                        {
+                            clamscanExe = exe;
+                            dbDir = d;
+                            EnsureCertsDir(exe);   // 运行时自愈：缺 certs 会导致 CVD 加载失败、静默零检出
+                            return true;   // 找到带完整库的引擎，最优解
+                        }
+                    }
+                    fallbackExe ??= exe;   // 记住第一个有引擎的目录兜底
+                }
+
+                // 没有任何目录带完整库：返回引擎（上层会记录"病毒库缺失"警告）
+                if (fallbackExe != null)
+                {
+                    clamscanExe = fallbackExe;
+                    dbDir = Path.Combine(Path.GetDirectoryName(fallbackExe), "db");
+                    EnsureCertsDir(fallbackExe);
+                    return true;
                 }
             }
             catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
-            return null;
+            return false;
+        }
+
+        /// <summary>
+        /// ClamAV 1.4+ 启动时会校验 bytecode 签名，若 clamscan.exe 同级缺 certs 目录，
+        /// libclamav 报 "Invalid certs directory" → "Broken or not a CVD file" → 加载 0 个特征，
+        /// 引擎"看似运行、实际零检出"。发布包复制空目录会被忽略，故必须运行时显式创建。
+        /// </summary>
+        internal static void EnsureCertsDir(string clamscanExe)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(clamscanExe)) return;
+                string dir = Path.GetDirectoryName(clamscanExe);
+                if (string.IsNullOrEmpty(dir)) return;
+                string certs = Path.Combine(dir, "certs");
+                if (!Directory.Exists(certs)) Directory.CreateDirectory(certs);
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
         }
     }
 }

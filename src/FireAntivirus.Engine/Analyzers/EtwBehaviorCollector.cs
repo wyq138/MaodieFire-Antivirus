@@ -37,6 +37,31 @@ namespace FireAntivirus.Engine.Analyzers
         public static string LastError { get; private set; } = "";
         public static long TotalEvents { get; private set; }
 
+        /// <summary>当前进程是否已提升为管理员（ETW 内核 provider 注册的硬性前提）。</summary>
+        public static bool IsAdministrator()
+        {
+            try
+            {
+                var principal = new System.Security.Principal.WindowsPrincipal(
+                    System.Security.Principal.WindowsIdentity.GetCurrent());
+                return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 面向 UI 的真实运行态文本：区分"未启用/无权限/启动中/运行中(含事件数)/失败原因"，
+        /// 杜绝"开关开着但引擎没跑"的假象。
+        /// </summary>
+        public static string GetStatusText()
+        {
+            if (!Enabled) return "未启用（开关关闭）";
+            if (IsRunning) return $"运行中 · 已采集 {TotalEvents} 条内核事件";
+            if (!IsAdministrator()) return "未运行 · 缺少管理员权限（ETW 内核 provider 需提升）";
+            if (!string.IsNullOrEmpty(LastError)) return "启动失败 · " + LastError;
+            return "未运行（尚未启动）";
+        }
+
         public static event Action<EtwBehaviorEvent> Behavior;
 
         private static readonly object _lock = new object();
@@ -48,7 +73,14 @@ namespace FireAntivirus.Engine.Analyzers
             lock (_lock)
             {
                 if (IsRunning) return true;
-                if (!Enabled) return false;
+                if (!Enabled) { LastError = "采集器已禁用"; return false; }
+                if (!IsAdministrator())
+                {
+                    LastError = "缺少管理员权限，无法注册 ETW 内核 provider";
+                    FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Warning,
+                        "ETW 启动跳过: " + LastError);
+                    return false;
+                }
                 try
                 {
                     _session = new TraceEventSession("FireAntivirus-ETW", TraceEventSessionOptions.Create)

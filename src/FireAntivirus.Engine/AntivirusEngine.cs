@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Runtime.InteropServices;
 using System.Net.Http;
 using Newtonsoft.Json.Linq;
 using FireAntivirus.Data;
@@ -69,8 +70,12 @@ namespace FireAntivirus.Engine
     public class AntivirusEngine : IDisposable
     {
         #region 扫描缓存
-        private static readonly Dictionary<string, (ScanResult result, DateTime timestamp)> _scanCache =
-            new Dictionary<string, (ScanResult, DateTime)>(StringComparer.OrdinalIgnoreCase);
+        // 缓存键含内容指纹（大小 + 最后写入 UTC）+ 特征库版本，杜绝两类漏报：
+        //  (1) 同路径换内容绕过：病毒替换原路径载荷，仅按路径命中缓存会返回旧"干净"结果；
+        //  (2) 特征库更新后旧缓存不失效：文件扫过判干净，病毒库新增其特征后仍返回缓存 Clean。
+        // sigVersion 取当前已加载特征数，库增长（联网更新/新增特征）即令旧缓存失效。
+        private static readonly Dictionary<string, (ScanResult result, DateTime timestamp, long length, long writeTicks, int sigVersion)> _scanCache =
+            new Dictionary<string, (ScanResult, DateTime, long, long, int)>(StringComparer.OrdinalIgnoreCase);
         private static readonly TimeSpan _cacheExpiration = TimeSpan.FromMinutes(5);
         private static readonly object _cacheLock = new object();
 
@@ -254,6 +259,13 @@ namespace FireAntivirus.Engine
         // 签名: filePath -> (IsMalicious, Confidence, Prediction)；null = 宿主未注入，跳过该票。
         public static Func<string, (bool IsMalicious, double Confidence, string Prediction)> MlProbe { get; set; }
 
+        /// <summary>
+        /// AI 智能检测总开关（EMBER V3 树集成 + 四模型 ML 集成两个通道一起受控）。
+        /// 默认 true = 自动保底开启；实时防护与手动扫描共用同一条 ScanFileCore 判定链，
+        /// 因此这一处开关对两条链路同时生效。设置页驱动，热路径直接读静态字段，零 IO。
+        /// </summary>
+        public static bool AiDetectionEnabled { get; set; } = true;
+
         /// <summary>Melix EMBER 树模型路径（存在则加载在线/离线树模型，否则使用内置专家树）。</summary>
         private static readonly string MelixModelPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -330,16 +342,27 @@ namespace FireAntivirus.Engine
 
         #region 主要扫描方法
         /// <summary>
-        /// 扫描单个文件 - 使用ClamAV + 本地分析
+        /// 扫描单个文件 - 核心判定链（由 ScanFile 包装，判毒后走 Defender 兜底二次确认）
         /// </summary>
-        public ScanResult ScanFile(string filePath)
+        private ScanResult ScanFileCore(string filePath)
         {
-            // 检查扫描缓存
+            // 检查扫描缓存（内容寻址：路径 + 大小 + 最后写入时间，三者一致才命中）
+            long curLength = -1, curWriteTicks = -1;
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (fi.Exists) { curLength = fi.Length; curWriteTicks = fi.LastWriteTimeUtc.Ticks; }
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
+
             lock (_cacheLock)
             {
                 if (_scanCache.TryGetValue(filePath, out var cached))
                 {
-                    if (DateTime.Now - cached.timestamp < _cacheExpiration)
+                    bool contentSame = curLength == cached.length && curWriteTicks == cached.writeTicks;
+                    // 特征库版本变化（更新/新增特征）时旧缓存必须失效，否则新特征无法翻案 → 漏报
+                    bool sigSame = cached.sigVersion == SignatureDatabaseUpdater.HashCount;
+                    if (contentSame && sigSame && DateTime.Now - cached.timestamp < _cacheExpiration)
                     {
                         // 返回缓存的副本，避免外部修改影响缓存
                         var cachedCopy = new ScanResult
@@ -389,17 +412,14 @@ namespace FireAntivirus.Engine
                     return result;
                 }
 
-                // 1b. 清白哈希记忆库（白名单优先架构）：曾被弱证据怀疑但最终放行、或用户点"忽略"的文件，
-                //     哈希入库后永久秒过。误报只可能发生第一次。强证据（特征/ClamAV/YARA/云确认）位于
-                //     本检查之后仍可翻案——"已知好"挡启发式误报，"已知坏"特征优先级最高，两者不冲突。
+                // 1b. 清白哈希记忆库：仅作为"豁免弱证据"的信号，绝不提前 return。
+                //     关键加固：旧实现在此直接 return，导致文件一旦入清白库，后续即便特征库/
+                //     ClamAV/YARA/云权威确认判恶意也永远无法翻案（一次洗白，永久免杀）。
+                //     现改为记录 knownGood 标志，强证据链照常执行；只有走到弱证据裁决时
+                //     才用它豁免，实现"已知好挡启发式误报，已知坏特征优先级最高"。
                 string fileHash = null;
                 try { fileHash = GetFileHash(filePath); } catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
-                if (!string.IsNullOrEmpty(fileHash) && WhitelistStore.IsKnownGood(fileHash))
-                {
-                    result.DetectionMethod = "Clean-Whitelisted";
-                    result.AdditionalInfo = "清白哈希记忆库命中（此前已核实放行）";
-                    return result;
-                }
+                bool knownGood = !string.IsNullOrEmpty(fileHash) && WhitelistStore.IsKnownGood(fileHash);
 
                 // 2. 系统文件检查
                 if (IsSystemFile(filePath))
@@ -561,8 +581,9 @@ namespace FireAntivirus.Engine
                 }
 
                 // ML 四模型集成评分（熵/PE头/导入表/哈希特征提取），独立投票方；
-                // 探测实现由宿主注入（MlProbe），仅对 PE/脚本/宏文档候选且 ≤8MB 的文件运行，控制全盘扫描开销
-                if (FireAntivirus.Engine.Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath))
+                // 探测实现由宿主注入（MlProbe），仅对 PE/脚本/宏文档候选且 ≤8MB 的文件运行，控制全盘扫描开销。
+                // 受 AiDetectionEnabled 总开关控制（设置页「AI 智能检测」，默认开=自动保底）。
+                if (AiDetectionEnabled && FireAntivirus.Engine.Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath))
                 {
                     try
                     {
@@ -597,7 +618,8 @@ namespace FireAntivirus.Engine
                 // Melix EMBER V3 树集成（2568 维真实 PE 特征 + 内置/在线树模型），独立投票方。
                 // 与四模型通道并列：四模型侧重通用统计，Melix 侧重 PE 结构语义（加壳/RWX/导入表/节区布局）。
                 // 仅 PE 及脚本/宏候选、≤8MB；概率 <0.75 不投票（防误报），≥0.75 作弱证据进入共识。
-                if (FireAntivirus.Engine.Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath))
+                // 受 AiDetectionEnabled 总开关控制（设置页「AI 智能检测」，默认开=自动保底）。
+                if (AiDetectionEnabled && FireAntivirus.Engine.Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath))
                 {
                     try
                     {
@@ -682,6 +704,15 @@ namespace FireAntivirus.Engine
                     }
                 }
 
+                // ===== 强证据权威判定（修复既有漏判 bug：此前 strongVotes/strongHit 累加后从未被判定，
+                // YARA 内置家族规则/LMD 精确哈希命中被白白丢弃 → 已知病毒漏报）=====
+                // 强证据 = 精确特征/权威引擎单一命中即确认，不参与弱证据共识，杜绝漏报。
+                if (strongHit != null && strongVotes > 0)
+                {
+                    strongHit.Confidence = Math.Max(strongHit.Confidence, 0.95);
+                    return strongHit;
+                }
+
                 // ===== 分级共识判定(强证据保检出, 弱证据防误报) =====
 
                 // 同名威胁去重：不同检测器对同一底层特征（同一批字符串/填充模式/同一规则族）重复刷票
@@ -693,31 +724,33 @@ namespace FireAntivirus.Engine
                     .ToList();
 
                 // 系统目录弱证据豁免：Windows 系统目录下大量正常文件无嵌入签名（catalog 签名/自带库），
-                // 被启发式误报是行业公认重灾区。弱证据（含共识）不判系统目录文件；强证据
-                //（特征/ClamAV/YARA/云权威确认）在更早分支已返回，仍会照报。
-                if (IsWindowsSystemDir(filePath) && weakHits.Count > 0)
+                // 被启发式误报是行业公认重灾区。但加固要点：
+                //   1) 仅豁免"弱证据未达共识"（<3票）的情况；系统目录内 ≥3 源共识照常定罪，
+                //      杜绝攻击者把木马放进系统目录借豁免免杀。
+                //   2) 豁免仅记录日志，不写入清白库——系统目录文件每次仍重新判定，
+                //      文件被替换后不受"永久清白"影响。
+                bool trustedSignature = HasValidSignature(filePath);
+
+                if (IsWindowsSystemDir(filePath) && weakHits.Count > 0 && weakHits.Count < 3)
                 {
                     LogHelper.Log(LogHelper.LogLevel.Info,
-                        $"[系统目录豁免] {filePath}: {weakHits.Count} 个弱信号在 Windows 系统目录下被豁免");
+                        $"[系统目录豁免] {filePath}: {weakHits.Count} 个弱信号未达共识，在 Windows 系统目录下豁免");
                     result.DetectionMethod = "SystemDirectory-Trusted";
-                    result.AdditionalInfo = $"Windows 系统目录文件，{weakHits.Count} 个弱信号豁免（强证据仍会判定）";
-                    if (!string.IsNullOrEmpty(fileHash)) WhitelistStore.Remember(fileHash);
+                    result.AdditionalInfo = $"Windows 系统目录文件，{weakHits.Count} 个弱信号未达共识豁免（强证据与多源共识仍会判定）";
                     return result;
                 }
-
-// 可信签名仲裁提前：签名可信的正规软件被多套启发式同时命中 = 启发式族误报，签名优先否决
-                bool trustedSignature = HasValidSignature(filePath);
 
                 // 弱证据未达共识 → 本地沙箱行为验证（根除误报的核心）：
                 // 社区 YARA 规则（如 shankar_php_php）/ 单一弱票对未签名文件不再直接定罪，
                 // 送 Sandboxie 运行 60 秒 + IOA 规则评分，只有观测到恶意行为（≥100）才弹窗处置。
+                // 加固：此处绝不写清白库——沙箱尚未验证，写入等于给免杀开后门；
+                //      只有沙箱明确判安全（AutoSandboxAnalyzer 的 VerifiedBenign 分支）才入清白库。
                 if (weakHits.Count > 0 && weakHits.Count < 3 &&
-                    Sandbox.AutoSandboxAnalyzer.Enabled && !trustedSignature)
+                    Sandbox.AutoSandboxAnalyzer.Enabled && !trustedSignature && !knownGood)
                 {
                     Sandbox.AutoSandboxAnalyzer.EnqueueForVerification(filePath, $"弱证据 {weakHits.Count} 票未达共识");
                     result.DetectionMethod = "Sandbox-Pending";
                     result.AdditionalInfo = $"弱证据({weakHits.Count}票)已送本地沙箱行为验证（60s 跟踪），确认恶意后处置";
-                    if (!string.IsNullOrEmpty(fileHash)) WhitelistStore.Remember(fileHash);
                     return result;
                 }
 
@@ -787,7 +820,7 @@ namespace FireAntivirus.Engine
                         $"[弱共识已忽略] {filePath}: {string.Join("、", weakHits.Select(w => w.ThreatName).Distinct())} (2 个弱引擎命中未达 3 源共识阈值)");
                     result.DetectionMethod = "Suspicious-Logged";
                     result.AdditionalInfo = $"2个弱引擎命中({string.Join("、", weakHits.Select(w => w.ThreatName).Distinct())})，未达 3 源共识阈值，不判定为威胁";
-                    if (!string.IsNullOrEmpty(fileHash)) WhitelistStore.Remember(fileHash);
+                    // 加固：未达阈值 ≠ 已验证安全。不写入清白库，避免木马以低弱票洗白后永久免杀。
                     return result;
                 }
 
@@ -804,9 +837,11 @@ namespace FireAntivirus.Engine
 
                     LogHelper.Log(LogHelper.LogLevel.Info,
                         $"[弱信号已忽略] {filePath}: {weakHits[0].ThreatName} (单一弱证据未达报告阈值)");
-                    result.DetectionMethod = "Clean-WithWeakSignal";
-                    result.AdditionalInfo = $"单一弱信号({weakHits[0].ThreatName})已记录，未达报告阈值不判定为威胁";
-                    if (!string.IsNullOrEmpty(fileHash)) WhitelistStore.Remember(fileHash);
+                    result.DetectionMethod = knownGood ? "Clean-KnownGood" : "Clean-WithWeakSignal";
+                    result.AdditionalInfo = knownGood
+                        ? "清白哈希记忆库命中，单一弱信号豁免（强证据仍会判定）"
+                        : $"单一弱信号({weakHits[0].ThreatName})已记录，未达报告阈值不判定为威胁";
+                    // 加固：不写入清白库。清白库只由沙箱验证安全/用户显式信任/签名+共识否决写入。
                     return result;
                 }
 
@@ -818,12 +853,71 @@ namespace FireAntivirus.Engine
                 result.DetectionMethod = "Error";
             }
 
-            // 存入扫描缓存
+            // 存入扫描缓存（附内容指纹，供下次校验）
+            long outLength = -1, outWriteTicks = -1;
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (fi.Exists) { outLength = fi.Length; outWriteTicks = fi.LastWriteTimeUtc.Ticks; }
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
             lock (_cacheLock)
             {
-                _scanCache[filePath] = (result, DateTime.Now);
+                _scanCache[filePath] = (result, DateTime.Now, outLength, outWriteTicks, SignatureDatabaseUpdater.HashCount);
             }
 
+            return result;
+        }
+
+        /// <summary>
+        /// 扫描单个文件（对外入口）：核心判定链 + （仅共识路径）Defender 兜底二次确认。
+        /// 兜底语义（防误报且绝不漏报，按用户要求收敛触发面）：
+        ///   1) 只有"本地多个引擎共同投票"认定的病毒（MultiEngine-Consensus）才送 Defender 二次确认——
+        ///      强证据（精确哈希/YARA/ClamAV 权威单命中）与单方弱证据由本地引擎直接裁决，不劳驾 Defender；
+        ///      因为这类判定证据已足够硬，送 Defender 只会拖慢热路径且无增益。
+        ///   2) 未达共识的干净文件不起 Defender 进程，零开销。
+        ///   3) Defender 也判毒 → 置信拉满 0.99，标注"双引擎确认"（更硬的证据）。
+        ///   4) Defender 判干净 / 不可用 → 不推翻共识判定（防新病毒漏报），仅如实标注分歧供复核。
+        ///   5) 仅在可执行/脚本/宏候选上复扫，避免对海量数据文件起进程造成卡顿。
+        /// </summary>
+        public ScanResult ScanFile(string filePath)
+        {
+            var result = ScanFileCore(filePath);
+            if (result == null || !result.IsInfected || !DefenderVerifier.Enabled)
+                return result;
+
+            // 关键收敛：只有"多引擎共同投票"的判定才进入 Defender 兜底二次确认。
+            // 强证据精确命中（哈希/YARA/ClamAV）与单方高置信判定由本地引擎直接裁决——证据已足够硬，
+            // 无需 Defender 背书；这也确保 Defender 只作为共识路径的自动报警兜底，绝不充当主力/低分票。
+            if (!string.Equals(result.DetectionMethod, "MultiEngine-Consensus", StringComparison.Ordinal))
+                return result;
+
+            // 兜底复扫：只对候选文件，且 Defender 可用
+            if (!Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath) || !DefenderVerifier.IsAvailable())
+                return result;
+
+            try
+            {
+                var second = DefenderVerifier.Verify(filePath);
+                if (second.Confirmed)
+                {
+                    result.Confidence = Math.Max(result.Confidence, 0.99);
+                    result.DetectionMethod = result.DetectionMethod + "+Defender-Confirmed";
+                    result.AdditionalInfo = (result.AdditionalInfo ?? "") +
+                        "；兜底二次确认：Windows Defender 本地引擎同样判毒（双引擎交叉确认，零误报）";
+                }
+                else
+                {
+                    // Defender 未确认 → 不推翻判定（新病毒 Defender 库可能尚未收录），如实标注分歧
+                    result.AdditionalInfo = (result.AdditionalInfo ?? "") +
+                        "；兜底二次确认：Defender 未报毒（自研引擎单方判定，建议人工复核）";
+                }
+            }
+            catch (Exception ex)
+            {
+                // 兜底失败绝不影响主判定
+                System.Diagnostics.Trace.WriteLine("FA-suppressed DefenderVerifier: " + ex.Message);
+            }
             return result;
         }
 
@@ -918,20 +1012,25 @@ namespace FireAntivirus.Engine
 
             try
             {
-                string clamscanPath = FindClamScan();
-                if (string.IsNullOrEmpty(clamscanPath) || !File.Exists(clamscanPath))
+                // 与批量池共用同一套解析：优先选带完整 CVD 库的引擎目录，杜绝空库目录导致离线零检出
+                if (!ClamAVBatchScanner.ResolveEngine(out string clamscanPath, out string dbPath) ||
+                    string.IsNullOrEmpty(clamscanPath) || !File.Exists(clamscanPath))
                 {
                     return result;
                 }
-
-                string dbPath = Path.Combine(Path.GetDirectoryName(clamscanPath), "db");
-                if (!Directory.Exists(dbPath))
-                    dbPath = Path.Combine(Path.GetDirectoryName(clamscanPath), "database");
+                if (string.IsNullOrEmpty(dbPath) || !Directory.Exists(dbPath))
+                {
+                    result.AdditionalInfo = "ClamAV 本地病毒库缺失，离线查杀能力不可用";
+                    return result;
+                }
 
                 var startInfo = new ProcessStartInfo
                 {
                     FileName = clamscanPath,
-                    Arguments = $"--database=\"{dbPath}\" --no-summary \"{filePath}\"",
+                    // 抗误报：--detect-pua=no 关闭 PUA(潜在不需要程序/广告软件/破解器/远程工具)检测——
+                    // 这是 ClamAV "乱报毒"的头号来源；此类多为合法软件，报毒=误报。
+                    // 真实恶意软件仍由官方签名 main/daily.cvd 精确检出，检出率不受影响。
+                    Arguments = $"--database=\"{dbPath}\" --detect-pua=no --no-summary \"{filePath}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
@@ -1012,20 +1111,50 @@ namespace FireAntivirus.Engine
 
             try
             {
-                // 读取文件内容供检测器使用；文件被占用/无权限（安装器临时 dll 等常态）时
-                // 直接放行——fileContent 为 null 继续跑 11 个检测器会引发 NRE 风暴（2026-11-07 日志实锤）
+                // 读取文件内容供检测器使用。加固：恶意进程常以独占句柄锁文件逃避内容检测，
+                // 旧实现直接放行 = 免杀后门。改为先用宽松共享模式（ReadWrite|Delete）重试读取，
+                // File.ReadAllBytes 默认以 FileShare.Read 打开，遇到持有写句柄的进程会失败。
                 byte[] fileContent = null;
                 try { fileContent = File.ReadAllBytes(filePath); }
                 catch (System.Exception ex)
                 {
                     FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Debug,
-                        "AntivirusEngine: 文件读取跳过（被占用/无权限）", ex.Message);
+                        "AntivirusEngine: 默认读取失败，尝试宽松共享模式重试", ex.Message);
+                    try
+                    {
+                        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete);
+                        using var ms = new MemoryStream();
+                        fs.CopyTo(ms);
+                        fileContent = ms.ToArray();
+                    }
+                    catch (System.Exception ex2)
+                    {
+                        FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Debug,
+                            "AntivirusEngine: 宽松共享模式仍失败", ex2.Message);
+                    }
                 }
 
                 if (fileContent == null || fileContent.Length == 0)
                 {
-                    result.DetectionMethod = "Skipped-Locked";
-                    result.AdditionalInfo = "文件无法读取（被占用或无权限），已跳过内容检测";
+                    // 加固：可执行文件被强制锁定且无法读取本身是强可疑信号（正常软件极少独占自己的
+                    // 可执行文件阻止杀软读取）。输出一条弱证据交共识裁决，而非静默判干净。
+                    bool executable = ExecutableExtensions.Contains(Path.GetExtension(filePath));
+                    if (executable)
+                    {
+                        result.IsInfected = true;
+                        result.ThreatName = "LockedExecutable";
+                        result.ThreatType = "Suspicious";
+                        result.Severity = "Low";
+                        result.Confidence = 0.6;
+                        result.DetectionMethod = "LockedExecutable";
+                        result.AdditionalInfo = "可执行文件被独占锁定无法读取（疑似防范杀软），列为弱证据交共识裁决";
+                    }
+                    else
+                    {
+                        result.DetectionMethod = "Skipped-Locked";
+                        result.AdditionalInfo = "文件无法读取（被占用或无权限），已跳过内容检测";
+                    }
                     return result;
                 }
 
@@ -1450,84 +1579,170 @@ namespace FireAntivirus.Engine
         #region 辅助方法
         private bool IsSystemFile(string filePath)
         {
-            // 仅对 Windows\System32 和 Windows\SysWOW64 下的系统文件放行
-            // Program Files 和 ProgramData 下的程序仍需扫描
-            string lower = filePath.ToLowerInvariant();
-            return lower.Contains("\\windows\\system32\\") ||
-                   lower.Contains("\\windows\\syswow64\\");
+            // 加固：旧实现用 lower.Contains("\\windows\\system32\\") 子串匹配，
+            // 攻击者构造 C:\evil\Windows\System32\ 等伪装路径即可骗取系统文件豁免。
+            // 改为规范化绝对路径 + 目录边界判定，且限定在系统盘真实系统目录。
+            string full = NormalizeFullPath(filePath);
+            if (string.IsNullOrEmpty(full)) return false;
+            string win = NormalizeFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            if (string.IsNullOrEmpty(win)) return false;
+            return IsUnderDirectory(full, Path.Combine(win, "System32")) ||
+                   IsUnderDirectory(full, Path.Combine(win, "SysWOW64"));
+        }
+
+        /// <summary>规范化绝对路径并统一分隔符，失败返回 null（不臆断）。</summary>
+        private static string NormalizeFullPath(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path)) return null;
+                string full = Path.GetFullPath(path).TrimEnd('\\', '/');
+                return full.Replace('/', '\\');
+            }
+            catch { return null; }
+        }
+
+        /// <summary>路径是否位于 dir 目录内（含边界，避免 C:\WindowsEvil 误判为 C:\Windows）。</summary>
+        private static bool IsUnderDirectory(string fullPath, string dir)
+        {
+            string d = NormalizeFullPath(dir);
+            if (d == null || fullPath == null) return false;
+            return fullPath.StartsWith(d + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
-        /// Windows 系统目录判定（弱证据豁免用）：C:\Windows\ 全树（除 Temp——恶意载荷常用落地目录）。
-        /// 系统目录下大量正常文件无嵌入签名（catalog 签名/自带库），启发式误报重灾区。
+        /// Windows 系统目录判定（弱证据豁免用）：系统盘 C:\Windows 全树（除 Temp）。
+        /// 加固：用规范化路径 + 目录边界，杜绝伪装路径骗取豁免；Temp 子树保留扫描。
         /// </summary>
         private static bool IsWindowsSystemDir(string filePath)
         {
-            string lower = filePath?.ToLowerInvariant() ?? "";
-            if (!lower.Contains("\\windows\\")) return false;
-            if (lower.Contains("\\windows\\temp\\")) return false;
+            string full = NormalizeFullPath(filePath);
+            string win = NormalizeFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            if (full == null || win == null) return false;
+            if (!IsUnderDirectory(full, win)) return false;
+            if (IsUnderDirectory(full, Path.Combine(win, "Temp"))) return false;
             return true;
         }
 
+        // Authenticode 真实校验所需的 WinTrust 结构（WinVerifyTrust 校验签名覆盖文件 + 证书链 + 吊销）
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            public IntPtr pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPCallbackData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
+            new Guid("{00AAC56B-CD44-11D0-8CC2-00C04FC295EE}");
+
+        [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, ref WINTRUST_DATA pWVTData);
+
+        /// <summary>
+        /// 加固后的签名可信判定：先用 WinVerifyTrust 做真实 Authenticode 验证（签名确实覆盖该文件、
+        /// 证书链可追溯到受信任根、未吊销），再用 X509Chain 复核；最后才比对可信发布者。
+        /// 杜绝旧实现"只看 Subject 字符串包含 Microsoft"导致自签证书改名即可骗取信任的漏洞。
+        /// </summary>
         private bool HasValidSignature(string filePath)
         {
             try
             {
-                byte[] peData = File.ReadAllBytes(filePath);
-                
-                // 检查DOS头
-                if (peData.Length < 64 || peData[0] != 0x4D || peData[1] != 0x5A)
-                    return false;
+                if (!File.Exists(filePath)) return false;
 
-                int peOffset = BitConverter.ToInt32(peData, 60);
-                if (peOffset + 4 > peData.Length) return false;
-                
-                // 检查PE签名
-                if (peData[peOffset] != 0x50 || peData[peOffset + 1] != 0x45)
-                    return false;
-
-                // 获取签名目录
-                int securityDirOffset = peOffset + 24 + 128;
-                if (securityDirOffset + 8 > peData.Length) return false;
-
-                uint rva = BitConverter.ToUInt32(peData, securityDirOffset);
-                uint size = BitConverter.ToUInt32(peData, securityDirOffset + 4);
-
-                if (rva == 0 || size == 0) return false;
-                if (rva + size > peData.Length) return false;
-
-                // 解析签名
-                byte[] sigData = new byte[size];
-                Array.Copy(peData, rva, sigData, 0, size);
-
-                if (sigData.Length <= 8) return false;
-                
-                ushort certType = BitConverter.ToUInt16(sigData, 2);
-                if (certType != 0x0002) return false;
-
-                byte[] pkcs7 = new byte[sigData.Length - 8];
-                Array.Copy(sigData, 8, pkcs7, 0, pkcs7.Length);
-
-                var cert = new X509Certificate2(pkcs7);
-                
-                // 检查证书有效期
-                if (DateTime.Now < cert.NotBefore || DateTime.Now > cert.NotAfter)
-                    return false;
-
-                // 检查是否为可信发布者
-                string subject = cert.Subject;
-                foreach (var trusted in TrustedPublishers)
+                // 第一关：WinVerifyTrust 真实校验（WTD_UI_NONE=2, WTD_REVOKE_WHOLECHAIN=4, WTD_CHOICE_FILE=1）
+                IntPtr fileInfoPtr = IntPtr.Zero, pathPtr = IntPtr.Zero;
+                try
                 {
-                    if (subject.Contains(trusted, StringComparison.OrdinalIgnoreCase))
-                        return true;
+                    pathPtr = Marshal.StringToHGlobalUni(filePath);
+                    var fileInfo = new WINTRUST_FILE_INFO
+                    {
+                        cbStruct = (uint)Marshal.SizeOf<WINTRUST_FILE_INFO>(),
+                        pcwszFilePath = pathPtr,
+                        hFile = IntPtr.Zero,
+                        pgKnownSubject = IntPtr.Zero
+                    };
+                    fileInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_FILE_INFO>());
+                    Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+                    var wvt = new WINTRUST_DATA
+                    {
+                        cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>(),
+                        pPolicyCallbackData = IntPtr.Zero,
+                        pSIPCallbackData = IntPtr.Zero,
+                        dwUIChoice = 2,                 // WTD_UI_NONE：不弹任何 UI
+                        fdwRevocationChecks = 4,        // WTD_REVOKE_WHOLECHAIN：整链吊销检查
+                        dwUnionChoice = 1,              // WTD_CHOICE_FILE
+                        pFile = fileInfoPtr,
+                        dwStateAction = 0,
+                        hWVTStateData = IntPtr.Zero,
+                        pwszURLReference = IntPtr.Zero,
+                        dwProvFlags = 0,
+                        dwUIContext = 0,
+                        pSignatureSettings = IntPtr.Zero
+                    };
+
+                    // Guid 是 struct，作 ref 参数需私有副本（静态只读字段不能作 ref）
+                    var action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                    int hr = WinVerifyTrust(IntPtr.Zero, ref action, ref wvt);
+                    if (hr != 0) return false; // 签名无效/被篡改/链不可信/已吊销 → 一律不信任
+                }
+                finally
+                {
+                    if (fileInfoPtr != IntPtr.Zero) Marshal.FreeHGlobal(fileInfoPtr);
+                    if (pathPtr != IntPtr.Zero) Marshal.FreeHGlobal(pathPtr);
                 }
 
-                return false; // 签名存在但不在信任列表中，不可信
+                // 第二关：取签名者证书，用 X509Chain 复核链到受信任根
+                using (var cert = X509Certificate.CreateFromSignedFile(filePath))
+                using (var cert2 = new X509Certificate2(cert))
+                {
+                    using var chain = new X509Chain();
+                    chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
+                    chain.ChainPolicy.RevocationFlag = X509RevocationFlag.EntireChain;
+                    chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+                    bool chainOk = chain.Build(cert2);
+                    if (!chainOk) return false;
+                    // 代码签名增强密钥用法：必须有 codeSigning EKU 或任意用途
+                    bool hasCodeSigningEku = cert2.Extensions
+                        .OfType<System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension>()
+                        .Any(eku => eku.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>()
+                            .Any(oid => oid.Value == "1.3.6.1.5.5.7.3.3"));
+                    if (!hasCodeSigningEku) return false;
+
+                    // 第三关：签名链真实验证通过，再比对可信发布者（此时主体已不可伪造）
+                    string subject = cert2.Subject;
+                    foreach (var trusted in TrustedPublishers)
+                    {
+                        if (subject.Contains(trusted, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                    return false; // 链有效但发布者不在信任列表 → 不享有签名否决权
+                }
             }
-            // 签名验证失败（文件被占用/无权限）是常态，静默跳过——逐文件 Error 日志会形成日志风暴
+            // 签名验证失败（文件被占用/无权限/非 PE）是常态，静默跳过——逐文件 Error 日志会形成日志风暴
             catch (System.Security.Cryptography.CryptographicException) { }
             catch (System.Security.SecurityException) { }
-            catch (Exception ex) { LogHelper.Log(LogHelper.LogLevel.Error, "验证文件签名失败", ex.Message); }
+            catch (Exception ex) { LogHelper.Log(LogHelper.LogLevel.Debug, "验证文件签名失败", ex.Message); }
 
             return false;
         }
@@ -1590,6 +1805,15 @@ namespace FireAntivirus.Engine
             return results;
         }
 
+        // 恶意载荷常见可执行/脚本扩展名——这些文件即便超过大小阈值也必须扫描，
+        // 杜绝"把木马塞进 >100MB 大文件即可免杀"的绕过。
+        private static readonly HashSet<string> ExecutableExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".dll", ".sys", ".scr", ".com", ".ocx", ".cpl", ".drv",
+            ".ps1", ".bat", ".cmd", ".vbs", ".js", ".jse", ".vbe", ".wsf", ".wsh",
+            ".msi", ".msp", ".msc", ".hta", ".lnk", ".jar", ".py", ".php", ".jsp"
+        };
+
         private List<string> GetFilesToScan(string directoryPath, ScanOptions options)
         {
             var files = new List<string>();
@@ -1603,7 +1827,10 @@ namespace FireAntivirus.Engine
                     try
                     {
                         var fi = new FileInfo(file);
-                        if (fi.Length <= maxSizeBytes)
+                        // 加固：可执行/脚本类文件无视大小阈值一律纳入扫描；
+                        // 仅对超大非可执行文件（数据/媒体）跳过，兼顾性能与检出率。
+                        bool executable = ExecutableExtensions.Contains(fi.Extension);
+                        if (fi.Length <= maxSizeBytes || executable)
                         {
                             files.Add(file);
                         }

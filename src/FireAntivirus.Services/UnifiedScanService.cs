@@ -267,6 +267,9 @@ namespace FireAntivirus.Services
                     result.ErrorMessage = "ClamAV ???????";
                     return result;
                 }
+
+                // ClamAV 1.4+ 校验 bytecode 签名：缺 certs 目录会导致 CVD 加载失败、静默零检出
+                try { Directory.CreateDirectory(Path.Combine(clamavDir, "certs")); } catch { }
                 
                 string scanPath = scanType switch
                 {

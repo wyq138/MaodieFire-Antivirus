@@ -535,8 +535,24 @@ namespace FireAntivirus.Engine
                     result.Score += 10;
                 }
 
-                // 文件位置
-                if (filePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase))
+                // 文件位置（修复前缀绕过：必须规范化目录边界，C:\Program FilesEvil 不再加分）
+                string pfRoot = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86Root = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                bool inProgramFiles = false;
+                try
+                {
+                    string normFile = Path.GetFullPath(filePath);
+                    foreach (var root in new[] { pfRoot, pf86Root })
+                    {
+                        if (string.IsNullOrEmpty(root)) continue;
+                        string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        if (normFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                            normFile.StartsWith(fullRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        { inProgramFiles = true; break; }
+                    }
+                }
+                catch { }
+                if (inProgramFiles)
                 {
                     result.Score += 15;
                 }

@@ -102,3 +102,13 @@ resized-*.png
 # 签名与部署脚本（用户私人工具，不入库）
 src/FireAntivirus.Driver/dist/*.ps1
 src/FireAntivirus.Driver/dist/*.cmd
+
+# 本地工作数据 / 第三方模型与样本 / 临时验证工程（不入库）
+.workbuddy/
+ml_models/
+src/_lgbm_verify/
+# ClamAV 病毒库运行时下载，另一处布局也排除
+src/ClamAV/db/
+# 分发打包产物（zip 巨大，不入库）
+releases/*.zip
+releases/

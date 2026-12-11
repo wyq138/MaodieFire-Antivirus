@@ -446,9 +446,20 @@ namespace FireAntivirus.Engine.Analyzers.Whitelist
 
         public bool ContainsPath(string path)
         {
+            // 加固：旧实现用裸 StartsWith，C:\Program Files 白名单会把
+            // C:\Program FilesEvil\malware.exe 也误判为白名单（前缀边界绕过）。
+            // 改为规范化路径 + 目录边界比较，且被白名单的路径本身或为其子路径才算命中。
+            string full;
+            try { full = System.IO.Path.GetFullPath(path).TrimEnd('\\', '/').Replace('/', '\\'); }
+            catch { return false; }
+
             foreach (var p in _paths)
             {
-                if (path.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                string dir;
+                try { dir = System.IO.Path.GetFullPath(p).TrimEnd('\\', '/').Replace('/', '\\'); }
+                catch { continue; }
+                if (full.Equals(dir, StringComparison.OrdinalIgnoreCase) ||
+                    full.StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

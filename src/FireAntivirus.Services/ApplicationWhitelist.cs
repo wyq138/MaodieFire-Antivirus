@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Xml.Serialization;
 using FireAntivirus.Data;
+using FireAntivirus.Common;
 using FireAntivirus.Common.Notification;
 
 namespace FireAntivirus.Services
@@ -405,6 +406,24 @@ namespace FireAntivirus.Services
         
         
         
+        /// <summary>规范化路径边界判定：filePath 是否位于 root 目录之下，杜绝 C:\Program FilesEvil 前缀绕过。
+        /// 含通配符的模式无法做边界判定，回退原 StartsWith 以保留配置兼容性。</summary>
+        private static bool IsPathUnderDirectory(string filePath, string root)
+        {
+            if (string.IsNullOrEmpty(filePath) || string.IsNullOrEmpty(root)) return false;
+            // 通配符模式（用户配置）无法规范化，保持原匹配语义
+            if (root.IndexOf('*') >= 0 || root.IndexOf('?') >= 0)
+                return filePath.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string normFile = Path.GetFullPath(filePath);
+                return normFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       normFile.StartsWith(fullRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         private bool IsWhitelisted(ProcessInfo processInfo)
         {
             // 检查进程名白名单
@@ -413,9 +432,9 @@ namespace FireAntivirus.Services
                 return true;
             }
             
-            // 检查路径白名单
-            if (!string.IsNullOrEmpty(processInfo.FilePath) && 
-                _whitelistedPaths.Any(path => processInfo.FilePath.StartsWith(path, StringComparison.OrdinalIgnoreCase)))
+            // 检查路径白名单（修复前缀绕过：必须目录边界匹配，C:\Program FilesEvil 不再命中 C:\Program Files）
+            if (!string.IsNullOrEmpty(processInfo.FilePath) &&
+                _whitelistedPaths.Any(path => IsPathUnderDirectory(processInfo.FilePath, path)))
             {
                 return true;
             }
@@ -427,10 +446,14 @@ namespace FireAntivirus.Services
                 return true;
             }
             
-            // 检查数字签名
-            if (processInfo.DigitalSignature)
+            // 检查数字签名（修复"有签名就自动信任"绕过）：
+            // 原 DigitalSignature 只是布尔标记，自签名/盗签木马改一下即可骗过。
+            // 改用中央防误杀守护：WinVerifyTrust 真验签名链 + 可信发布者名单 + 系统目录边界，
+            // 三重全过才信任；自签名/盗签文件 subject 不在受信名单，无法蒙混。
+            if (!string.IsNullOrEmpty(processInfo.FilePath) && File.Exists(processInfo.FilePath))
             {
-                return true; // 有数字签名的可执行文件自动信任
+                if (TrustedProcessGuard.IsProtectedProcess(processInfo.ProcessId, processInfo.ProcessName, processInfo.FilePath))
+                    return true;
             }
             
             return false;

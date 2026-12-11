@@ -25,6 +25,44 @@ namespace FireAntivirus.Engine.Sandbox
         private static string _sbieIni;
         private static string _sbieDir;
 
+        /// <summary>最近一次沙箱环境自检结果，供 UI 如实展示（避免"开关开着但环境没起来"的假防护）。
+        /// State: Ready=环境就绪 / Unavailable=组件或驱动缺失 / Disabled=用户关闭 / Checking=检查中。</summary>
+        public static string SelfCheckState { get; private set; } = "Checking";
+        public static string SelfCheckDetail { get; private set; } = string.Empty;
+
+        /// <summary>启动时预检沙箱环境（仅定位+服务/驱动探测，不强制弹窗）。结果写入 SelfCheckState/Detail。</summary>
+        public static async Task RunSelfCheckAsync()
+        {
+            try
+            {
+                if (!TryLocate())
+                {
+                    SelfCheckState = "Unavailable";
+                    SelfCheckDetail = "未找到 Sandboxie 组件（程序目录 Sandbox\\Start.exe / 系统安装路径均缺失），自动沙箱行为验证不可用。";
+                    Log("沙箱自检：组件缺失 - " + SelfCheckDetail);
+                    return;
+                }
+                bool ok = await EnsureConfiguredAsync();
+                if (ok)
+                {
+                    SelfCheckState = "Ready";
+                    SelfCheckDetail = "Sandboxie 服务/驱动/配置就绪，自动沙箱行为验证可用";
+                }
+                else
+                {
+                    SelfCheckState = "Unavailable";
+                    SelfCheckDetail = "Sandboxie 环境未就绪（服务或 SbieDrv 驱动启动失败），弱证据文件将跳过沙箱验证（不误报，但少一层确认）。";
+                }
+                Log("沙箱自检：" + SelfCheckState + " - " + SelfCheckDetail);
+            }
+            catch (Exception ex)
+            {
+                SelfCheckState = "Unavailable";
+                SelfCheckDetail = "沙箱自检异常：" + ex.Message;
+                Log("沙箱自检异常：" + ex.Message);
+            }
+        }
+
         public static string StartExe
         {
             get { lock (_lock) return _startExe; }

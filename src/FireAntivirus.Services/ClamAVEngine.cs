@@ -79,6 +79,7 @@ namespace FireAntivirus.Services
 
                         _clamscanPath = clamscanExe;
                         _freshclamPath = Path.Combine(fullPath, "freshclam.exe");
+                        try { Directory.CreateDirectory(Path.Combine(fullPath, "certs")); } catch { }
                         _isInitialized = true;
                         
                         _dataManager?.LogInfo($"ClamAV 路径: {_clamAVPath}");
@@ -95,6 +96,7 @@ namespace FireAntivirus.Services
                 _freshclamPath = Path.Combine(_clamAVPath, "freshclam.exe");
                 
                 Directory.CreateDirectory(_virusDatabasePath);
+                try { Directory.CreateDirectory(Path.Combine(_clamAVPath, "certs")); } catch { }
                 _isInitialized = true;
                 
                 _dataManager?.LogInfo($"ClamAV 使用默认路径: {_clamAVPath}");

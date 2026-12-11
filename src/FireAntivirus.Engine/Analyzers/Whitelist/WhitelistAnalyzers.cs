@@ -6,6 +6,27 @@ using System.IO;
 
 namespace FireAntivirus.Engine.Analyzers.Whitelist
 {
+    /// <summary>白名单路径边界匹配工具：杜绝 C:\Program FilesEvil 之类的前缀绕过。
+    /// 含通配符的模式回退原 StartsWith 以保留配置兼容性。</summary>
+    internal static class WhitelistPathMatch
+    {
+        public static bool IsUnder(string fullPath, string root)
+        {
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(root)) return false;
+            if (root.IndexOf('*') >= 0 || root.IndexOf('?') >= 0)
+                return fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string norm = Path.GetFullPath(fullPath);
+                return norm.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       norm.StartsWith(fullRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       norm.Equals(fullRoot, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+    }
+
     #region 文件白名单分析器
     public class FileWhitelistAnalyzer
     {
@@ -16,7 +37,7 @@ namespace FireAntivirus.Engine.Analyzers.Whitelist
         {
             if (_whitelistedFiles.Contains(filePath)) return true;
             foreach (var path in _whitelistedPaths)
-                if (filePath.StartsWith(path, StringComparison.OrdinalIgnoreCase)) return true;
+                if (WhitelistPathMatch.IsUnder(filePath, path)) return true;
             return false;
         }
 
@@ -67,7 +88,18 @@ namespace FireAntivirus.Engine.Analyzers.Whitelist
         public bool IsWhitelisted(string keyPath)
         {
             foreach (var key in _whitelistedKeys)
-                if (keyPath.StartsWith(key, StringComparison.OrdinalIgnoreCase)) return true;
+            {
+                // 注册表键同样是层级结构：HKLM\Software\Evil 不应命中 HKLM\Software\Good
+                if (key.IndexOf('*') >= 0 || key.IndexOf('?') >= 0)
+                {
+                    if (keyPath.StartsWith(key, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                else if (keyPath.StartsWith(key.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase) ||
+                         keyPath.Equals(key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
             return false;
         }
 

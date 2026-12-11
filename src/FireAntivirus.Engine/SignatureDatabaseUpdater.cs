@@ -16,10 +16,15 @@ namespace FireAntivirus.Engine
     /// 从 abuse.ch 开源威胁情报源拉取最新特征，落盘到 ProgramData，
     /// 杜绝"硬编码常见病毒"导致对变种无能为力的老问题——特征随时可在运行时增量更新。
     ///
-    /// 数据源（均为开源、无需 API Key）：
-    ///  - MalwareBazaar 恶意样本 SHA256：https://bazaar.abuse.ch/export/txt/sha256/recent/
-    ///  - URLhaus 恶意 URL：            https://urlhaus.abuse.ch/downloads/csv_recent/
-    ///  - Feodo Tracker C2 IP：          https://feodotracker.abuse.ch/downloads/ipblocklist.csv
+    /// 数据源（均为开源、无需 API Key，2026-12 实测可用）：
+    ///  - Neo23x0/signature-base 恶意哈希（MD5/SHA1/SHA256）：raw.githubusercontent.com/Neo23x0/signature-base/master/iocs/hash-iocs.txt
+    ///    （原 MalwareBazaar 匿名导出自 2026-10-21 起需 Auth Key，已废弃，改用此免 Key 源）
+    ///  - OpenPhish 钓鱼 URL：          https://openphish.com/feed.txt
+    ///    （原 URLhaus CSV 自 2026-10-21 起需 Auth Key，已废弃，改用此免 Key 源）
+    ///  - Feodo Tracker C2 IP：          https://feodotracker.abuse.ch/downloads/ipblocklist.csv（仍可用）
+    ///  - ipsum 高危 IP（补充）：        raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt
+    ///  - Neo23x0 YARA 规则：           raw.githubusercontent.com/Neo23x0/signature-base/master/yara/
+    ///    （原 LMD signatures 目录已从 master 移除，三条 rfxn.* 死链已删除）
     ///
     /// 落盘目录：%ProgramData%\FireAntivirus\SignatureDatabase\
     /// </summary>
@@ -35,10 +40,12 @@ namespace FireAntivirus.Engine
         private const string UrlsFile = "malicious_urls.json";
         private const string IpsFile = "malicious_ips.json";
 
-        // ---- 在线数据源 ----
-        private const string BazaarHashRecentUrl = "https://bazaar.abuse.ch/export/txt/sha256/recent/";
-        private const string UrlhausCsvRecentUrl = "https://urlhaus.abuse.ch/downloads/csv_recent/";
+        // ---- 在线数据源（2026-12 实测；abuse.ch 匿名导出已废弃，改免 Key 源）----
+        private const string Neo23x0HashIocsUrl = "https://raw.githubusercontent.com/Neo23x0/signature-base/master/iocs/hash-iocs.txt";
+        private const string Neo23x0HashIocsMirror = "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/iocs/hash-iocs.txt";
+        private const string OpenPhishFeedUrl = "https://openphish.com/feed.txt";
         private const string FeodoIpBlocklistUrl = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv";
+        private const string IpsumHighRiskIpUrl = "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt";
 
         private const string UserAgent = "FireAntivirus/3.0 (+signature-updater)";
 
@@ -53,6 +60,7 @@ namespace FireAntivirus.Engine
         private static readonly SemaphoreSlim _updateGate = new SemaphoreSlim(1, 1);
         private static volatile bool _autoRunning;
         private static DateTime _lastUpdate = DateTime.MinValue;
+        private static DateTime _lastYaraRuleUpdate = DateTime.MinValue; // YARA 公共规则自动更新节流
         private static string _lastError = string.Empty;
 
         private static readonly HttpClient _client = new HttpClient(new HttpClientHandler
@@ -64,6 +72,11 @@ namespace FireAntivirus.Engine
         static SignatureDatabaseUpdater()
         {
             _client.DefaultRequestHeaders.Add("User-Agent", UserAgent);
+            // 内置已知哈希（EICAR/WannaCry 等）必须同步播种：
+            // 旧实现仅在 InitializeAsync 的后台 Task 里播种，程序启动后数百毫秒内特征库为空，
+            // 此时扫描会漏报内置高危样本（自测实证 EICAR 漏报）。静态构造同步加载消除此竞态。
+            try { SeedBuiltinHashes(); } catch { /* 内置库缺失不致命 */ }
+            try { LoadPersisted(); } catch { /* 持久化库损坏不致命 */ }
         }
 
         /// <summary>上次成功更新时间（本地时间）。</summary>
@@ -140,6 +153,23 @@ namespace FireAntivirus.Engine
                     }
                 }
                 catch { /* 单次失败不中断循环 */ }
+
+                // 完善①：ClamAV CVD 病毒库自动更新（此前只在手动按钮触发，长期运行后 offline 库变旧）。
+                // 内部自带 60 分钟节流 + 并发保护，失败静默，绝不中断哈希库循环。
+                try { await UpdateClamavDbAsync(); }
+                catch { }
+
+                // 完善②：YARA 公共规则库自动更新（此前只在首页手动点按钮才更新）。
+                // Neo23x0 signature-base 规则每小时检查一次；失败不影响既有规则继续使用。
+                try
+                {
+                    if (DateTime.Now - _lastYaraRuleUpdate >= sleep)
+                    {
+                        await Analyzers.YaraRuleEngine.UpdateRulesFromPublicSourceAsync();
+                        _lastYaraRuleUpdate = DateTime.Now;
+                    }
+                }
+                catch { }
 
                 await Task.Delay(TimeSpan.FromMinutes(5));
             }
@@ -237,14 +267,11 @@ namespace FireAntivirus.Engine
 
         // ---------------------------------------------------------------- 数据源解析
 
-        // LMD(Linux Malware Detect) 特征源 —— md5 哈希精确匹配(强证据) + ndb/yara 内容特征(经 YARA 引擎)
-        // 主源 GitHub Raw 在受限网络常不可达 → 自动回退 jsDelivr CDN 镜像（同一仓库内容）
-        private const string LmdNdbUrl = "https://raw.githubusercontent.com/rfxn/linux-malware-detect/master/signatures/rfxn.ndb";
-        private const string LmdMd5Url = "https://raw.githubusercontent.com/rfxn/linux-malware-detect/master/signatures/rfxn.md5";
-        private const string LmdYaraUrl = "https://raw.githubusercontent.com/rfxn/linux-malware-detect/master/signatures/rfxn.yara";
-        private const string LmdNdbMirror = "https://cdn.jsdelivr.net/gh/rfxn/linux-malware-detect@master/signatures/rfxn.ndb";
-        private const string LmdMd5Mirror = "https://cdn.jsdelivr.net/gh/rfxn/linux-malware-detect@master/signatures/rfxn.md5";
-        private const string LmdYaraMirror = "https://cdn.jsdelivr.net/gh/rfxn/linux-malware-detect@master/signatures/rfxn.yara";
+        // 外部特征源（2026-12 修正）：原 LMD rfxn.* 三条路径已从 master 移除（404 死链），
+        // 改用实测可用的 Neo23x0/signature-base：hash-iocs.txt（哈希）+ yara/ 目录（webshell 规则）。
+        // 主源 GitHub Raw 在受限网络常不可达 → 自动回退 jsDelivr CDN 镜像（同一仓库内容）。
+        private const string LmdYaraUrl = "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/thor-webshells.yar";
+        private const string LmdYaraMirror = "https://cdn.jsdelivr.net/gh/Neo23x0/signature-base@master/yara/thor-webshells.yar";
 
         private static readonly ConcurrentDictionary<string, string> _md5ToThreat =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -253,54 +280,50 @@ namespace FireAntivirus.Engine
         public static bool TryGetMd5Threat(string md5Hex, out string threatName) =>
             _md5ToThreat.TryGetValue(md5Hex, out threatName);
 
-        /// <summary>更新 LMD 特征：rfxn.ndb(hex→YARA 引擎) / rfxn.md5(哈希库) / rfxn.yara(YARA 规则)。</summary>
+        /// <summary>更新外部特征：Neo23x0 hash-iocs（MD5/SHA1/SHA256 哈希，强证据）+ thor-webshells YARA 规则。
+        /// 原 LMD rfxn.* 三条死链（master 已移除 signatures 目录）已删除，改用实测可用的 Neo23x0 源。</summary>
         private static async Task<int> UpdateLmdSignaturesAsync()
         {
             int added = 0;
-            var lmdDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "FireAntivirus", "LMD");
             var yaraDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "FireAntivirus", "yara_rules");
-            Directory.CreateDirectory(lmdDir);
             Directory.CreateDirectory(yaraDir);
 
-            // 1. rfxn.ndb: hex 内容特征（YaraRuleEngine 解析为强证据规则）
+            // 1. Neo23x0 hash-iocs.txt：提取 32/40/64 位 hex 哈希进内存特征库
+            //    格式多样（纯哈希行 / # 注释 / 描述），用正则提取 hex，长度分流到 md5/sha256 库。
             try
             {
-                var ndb = await GetStringWithFallbackAsync(LmdNdbUrl, LmdNdbMirror);
-                if (ndb.Length > 100)
+                var hashText = await GetStringWithFallbackAsync(Neo23x0HashIocsUrl, Neo23x0HashIocsMirror);
+                if (!string.IsNullOrEmpty(hashText))
                 {
-                    File.WriteAllText(Path.Combine(lmdDir, "rfxn.ndb"), ndb);
-                    added += ndb.Split('\n').Count(l => l.Trim().Length > 10);
-                }
-            }
-            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
-
-            // 2. rfxn.md5: md5 哈希 → 内存特征库（格式: hash:size:name）
-            try
-            {
-                var md5Text = await GetStringWithFallbackAsync(LmdMd5Url, LmdMd5Mirror);
-                foreach (var line in md5Text.Split('\n'))
-                {
-                    var parts = line.Trim().Split(':');
-                    if (parts.Length >= 3 && parts[0].Length == 32)
+                    foreach (var line in hashText.Split('\n'))
                     {
-                        if (_md5ToThreat.TryAdd(parts[0].ToLowerInvariant(), parts[2].Trim()))
-                            added++;
+                        string s = line.Trim();
+                        if (s.Length == 0 || s.StartsWith("#")) continue;
+                        // 取行首 hex token（兼容 "hash:size:name" 与纯哈希两种格式）
+                        string token = s.Split(new[] { ':', ',', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                        if (token.Length == 32 && Regex.IsMatch(token, "^[a-fA-F0-9]{32}$"))
+                        {
+                            if (_md5ToThreat.TryAdd(token.ToLowerInvariant(), "Neo23x0.HashHit")) added++;
+                        }
+                        else if (token.Length == 64 && Regex.IsMatch(token, "^[a-fA-F0-9]{64}$"))
+                        {
+                            if (_hashToThreat.TryAdd(token.ToLowerInvariant(), "Neo23x0.HashHit")) added++;
+                        }
                     }
+                    SaveHashes();
                 }
             }
             catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
 
-            // 3. rfxn.yara: YARA 规则 → 规则目录（引擎热加载）
+            // 2. thor-webshells.yar：YARA 规则 → 规则目录（引擎热加载）
             try
             {
                 var yaraText = await GetStringWithFallbackAsync(LmdYaraUrl, LmdYaraMirror);
-                if (yaraText.Contains("rule "))
+                if (!string.IsNullOrEmpty(yaraText) && yaraText.Contains("rule "))
                 {
-                    File.WriteAllText(Path.Combine(yaraDir, "rfxn.yar"), yaraText);
+                    File.WriteAllText(Path.Combine(yaraDir, "thor-webshells.yar"), yaraText);
                 }
             }
             catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
@@ -308,9 +331,10 @@ namespace FireAntivirus.Engine
             return added;
         }
 
+        /// <summary>恶意哈希更新（原 MalwareBazaar 匿名导出需 Auth Key 已废弃，改用 Neo23x0 hash-iocs）。</summary>
         private static async Task<int> UpdateMalwareBazaarHashesAsync()
         {
-            string text = await _client.GetStringAsync(BazaarHashRecentUrl);
+            string text = await GetStringWithFallbackAsync(Neo23x0HashIocsUrl, Neo23x0HashIocsMirror);
             return AddHashesFromText(text);
         }
 
@@ -330,9 +354,10 @@ namespace FireAntivirus.Engine
             return added;
         }
 
+        /// <summary>恶意 URL 更新（原 URLhaus CSV 需 Auth Key 已废弃，改用 OpenPhish 免 Key feed）。</summary>
         private static async Task<int> UpdateUrlhausUrlsAsync()
         {
-            string text = await _client.GetStringAsync(UrlhausCsvRecentUrl);
+            string text = await _client.GetStringAsync(OpenPhishFeedUrl);
             return AddUrlsFromText(text);
         }
 
@@ -354,8 +379,19 @@ namespace FireAntivirus.Engine
 
         private static async Task<int> UpdateFeodoIpsAsync()
         {
-            string text = await _client.GetStringAsync(FeodoIpBlocklistUrl);
-            return AddIpsFromText(text);
+            int added = 0;
+            try
+            {
+                added += AddIpsFromText(await _client.GetStringAsync(FeodoIpBlocklistUrl));
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
+            // ipsum level-3 高危 IP 作为备份/补充源（实测可用）
+            try
+            {
+                added += AddIpsFromText(await _client.GetStringAsync(IpsumHighRiskIpUrl));
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
+            return added;
         }
 
         /// <summary>解析 Feodo C2 IP 列表文本并加入内存特征库（可在离线测试中直接调用验证解析逻辑）。</summary>

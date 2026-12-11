@@ -4,8 +4,10 @@ using System.Threading;
 using System.Management;
 using System.Net.NetworkInformation;
 using System.Diagnostics;
+using System.IO;
 using FireAntivirus.Data;
 using FireAntivirus.Engine;
+using FireAntivirus.Common;
 
 namespace FireAntivirus.Services
 {
@@ -269,19 +271,24 @@ private bool IsSuspiciousBehavior(ProcessBehavior behavior)
                 string processPath = "";
                 try { processPath = process.MainModule?.FileName ?? ""; } catch (System.Exception ex) { FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Error, "BehaviorMonitor.cs 捕获异常", ex.Message); }
                 
-                // 2. 白名单：系统目录和Program Files
-                string[] trustedPaths = {
-                    @"C:\Windows\",
-                    @"C:\Program Files",
-                    @"C:\Program Files (x86)",
-                    @"C:\Windows\System32",
-                    @"C:\Windows\SysWOW64"
-                };
-                
-                foreach (var trusted in trustedPaths)
+                // 2. 白名单：仅系统目录且带可信签名才豁免（修复一刀切前缀绕过）
+                // 原逻辑用 StartsWith(@"C:\Program Files") 无目录边界：
+                //   (a) C:\Program FilesEvil\ 前缀即可骗取信任；
+                //   (b) 任何落进 Program Files 的木马都会完全跳过行为检测。
+                // 新逻辑：系统目录必须是规范化路径边界匹配 + Authenticode 真签名有效，
+                //   Program Files 不再无条件豁免——有真签名的正规软件才信任，无签名落盘照常检测。
+                if (!string.IsNullOrEmpty(processPath) && File.Exists(processPath))
                 {
-                    if (processPath.StartsWith(trusted, StringComparison.OrdinalIgnoreCase))
-                        return false; // 可信路径，跳过
+                    string normPath = Path.GetFullPath(processPath);
+                    bool inSystemDir = IsInWindowsSystemDirectory(normPath);
+                    // 系统目录仍需真签名：系统组件由微软签名，未签名即为可疑植入
+                    if (inSystemDir && TrustedProcessGuard.VerifyAuthenticode(processPath).IsValid)
+                        return false;
+                    // Program Files：不再靠路径豁免，只信任有真实有效签名的程序
+                    bool inProgramFiles = IsUnderDirectory(normPath, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)) ||
+                                          IsUnderDirectory(normPath, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+                    if (inProgramFiles && TrustedProcessGuard.VerifyAuthenticode(processPath).IsValid)
+                        return false;
                 }
                 
                 // 3. 检查进程名称的熵值（高熵表示可能是随机命名）。
@@ -307,7 +314,32 @@ private bool IsSuspiciousBehavior(ProcessBehavior behavior)
             }
             catch { return false; }
         }
-        
+
+        /// <summary>规范化路径边界判定：filePath 是否位于 root 目录之下（含 root 本身），杜绝 C:\Program FilesEvil 前缀绕过。</summary>
+        private static bool IsUnderDirectory(string filePath, string root)
+        {
+            if (string.IsNullOrEmpty(filePath) || string.IsNullOrEmpty(root)) return false;
+            try
+            {
+                string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string normFile = Path.GetFullPath(filePath);
+                return normFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       normFile.StartsWith(fullRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Windows 系统目录判定（System32/SysWOW64/Windows 根），排除 Temp 落地目录，边界匹配。</summary>
+        private static bool IsInWindowsSystemDirectory(string normPath)
+        {
+            if (string.IsNullOrEmpty(normPath)) return false;
+            string windowsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            if (!IsUnderDirectory(normPath, windowsRoot)) return false;
+            // Temp 是恶意载荷高频落地目录，从系统目录豁免中排除
+            if (IsUnderDirectory(normPath, Path.Combine(windowsRoot, "Temp"))) return false;
+            return true;
+        }
+
         // 计算字符串熵值
         private double CalculateStringEntropy(string input)
         {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -48,15 +49,9 @@ namespace FireAntivirus.RealTimeProtectionPlus
         private Timer _lsassScanTimer;
         private bool _isMonitoring;
 
-        // 命令行行为检测只对这些宿主取 CommandLine：ATT&CK 命令（凭据转储/卷影删除/日志清除…）
-        // 必须由这些进程执行；WMI 查询有开销，进程创建风暴下不能对每个 PID 都查。
-        private static readonly HashSet<string> CommandLineHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe",
-            "rundll32.exe", "regsvr32.exe", "certutil.exe", "wmic.exe", "bcdedit.exe", "vssadmin.exe",
-            "reg.exe", "diskshadow.exe", "wevtutil.exe", "netsh.exe", "attrib.exe",
-            "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe"
-        };
+        // 命令行查询短 TTL 缓存：同一次进程创建会在血缘注册 + 行为分析两处各查一次，
+        // 去重降低 WMI 开销；TTL 2 秒避免进程退出后 PID 复用读到陈旧命令行。
+        private static readonly ConcurrentDictionary<int, (string Cmd, DateTime Expire)> CmdLineCache = new();
 
         // VAD 隐匿内存扫描目标：Office/浏览器/脚本宿主/LOLBins（扫描开销大，不做全系统枚举）
         private static readonly HashSet<string> VadTargetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -437,15 +432,6 @@ namespace FireAntivirus.RealTimeProtectionPlus
             }
         }
 
-        private static bool IsCommandLineHost(string processName)
-        {
-            if (string.IsNullOrEmpty(processName)) return false;
-            string name = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                ? processName
-                : processName + ".exe";
-            return CommandLineHosts.Contains(name);
-        }
-
         private void OnProcessCreated(object sender, EventArrivedEventArgs e)
         {
             try
@@ -471,7 +457,9 @@ namespace FireAntivirus.RealTimeProtectionPlus
                 {
                     int.TryParse(parentProcessId, out var lineageParentPid);
                     string lineagePath = "";
-                    string lineageCmd = IsCommandLineHost(processName) ? GetProcessCommandLine(lineagePid) : "";
+                    // 对所有进程取命令行：LOLBins/ASR 规则大量依赖 cmdline 标记（RequireCmd），
+                    // 若只对固定宿主取值，certutil/mshta/installutil 等无文件执行链路会漏报。
+                    string lineageCmd = GetProcessCommandLine(lineagePid);
                     try
                     {
                         using var lp = Process.GetProcessById(lineagePid);
@@ -514,7 +502,7 @@ namespace FireAntivirus.RealTimeProtectionPlus
                 // ==== ATT&CK 高级行为检测（凭据访问 / 防御规避）====
                 // 与进程画像扫描并行：命中即经统一威胁链弹出处置窗口（终止/隔离/信任由用户决定，
                 // 不自动杀进程——运维工具如 procdump 会被管理员合法使用，自动终止误伤率高）。
-                if (int.TryParse(processId, out var behaviorPid) && IsCommandLineHost(processName))
+                if (int.TryParse(processId, out var behaviorPid))
                 {
                     try
                     {
@@ -968,17 +956,29 @@ namespace FireAntivirus.RealTimeProtectionPlus
 
         private string GetProcessCommandLine(int processId)
         {
+            // 短 TTL 命中直接返回（同一创建事件的重复查询去重）
+            if (CmdLineCache.TryGetValue(processId, out var cached) && cached.Expire > DateTime.UtcNow)
+                return cached.Cmd;
+
+            string result = "";
             try
             {
                 using var searcher = new ManagementObjectSearcher(
                     $"SELECT CommandLine FROM Win32_Process WHERE ProcessId = {processId}");
                 foreach (var obj in searcher.Get())
                 {
-                    return obj["CommandLine"]?.ToString() ?? "";
+                    result = obj["CommandLine"]?.ToString() ?? "";
+                    break;
                 }
             }
             catch (System.Exception ex) { FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Error, "RealTimeProtectionPlusManager.cs 捕获异常", ex.Message); }
-            return "";
+
+            CmdLineCache[processId] = (result, DateTime.UtcNow.AddSeconds(2));
+            // 惰性清理过期项，避免缓存无限增长
+            if (CmdLineCache.Count > 512)
+                foreach (var kv in CmdLineCache)
+                    if (kv.Value.Expire <= DateTime.UtcNow) CmdLineCache.TryRemove(kv.Key, out _);
+            return result;
         }
 
         private bool IsSuspiciousCommandLine(string cmdLine)

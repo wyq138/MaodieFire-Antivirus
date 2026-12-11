@@ -266,14 +266,26 @@ namespace FireAntivirus.Engine.Kernel
         }
 
         /// <summary>
-        /// 初始化用户模式保护
+        /// 当前是否处于真实内核态保护（驱动已加载）。驱动未装时为 false，
+        /// 供 UI 如实显示防护级别——旧实现驱动没装也返回"保护已启用"，掩盖了零防护状态。
+        /// </summary>
+        public bool IsKernelModeActive => _driverHandle != IntPtr.Zero && _driverHandle != (IntPtr)(-1) && _isInitialized;
+
+        /// <summary>
+        /// 初始化用户模式保护（驱动未加载时的降级通道）。
+        /// 注意：用户态无法拦截内核级进程创建/注入，防护级别显著低于驱动，
+        /// 因此如实记录警告日志，不再谎称"保护已启用"而掩盖真实防护缺口。
+        /// 文件/进程/注册表的用户态兜底由 FireAntivirus.Services 的 FileMonitor / ProcessMonitor 承担。
         /// </summary>
         private bool InitializeUserModeProtection()
         {
             try
             {
-                // 用户模式下的基础保护
-                Console.WriteLine("用户模式保护已启用");
+                FireAntivirus.Common.LogHelper.Log(
+                    FireAntivirus.Common.LogHelper.LogLevel.Warning,
+                    "内核驱动未加载，已降级为用户态监控（无法拦截内核级注入/进程创建，防护能力受限）");
+                // 用户态兜底监控由 Services 层（FileMonitor/ProcessMonitor/RegistryMonitor）实际承担，
+                // 这里返回 true 仅表示"降级通道可用"，并通过 IsKernelModeActive=false 如实暴露防护级别。
                 return true;
             }
             catch
@@ -366,6 +378,90 @@ namespace FireAntivirus.Engine.Kernel
         private static KernelProtectionInterface _shared;
         private static bool _mbrGuard;
         private static bool _gptGuard;
+
+        /// <summary>最近一次自动安装/加载内核防护的结果，供 UI 如实展示（不再静默降级）。
+        /// AutoState: Ready=已加载 / NeedAdmin=需管理员 / NeedTestSigning=需测试签名 / Failed=其它失败 / Disabled=用户关闭。</summary>
+        public static string AutoState { get; private set; } = "Checking";
+        public static string AutoDetail { get; private set; } = string.Empty;
+        public static bool AutoEnabled { get; set; } = true;
+
+        /// <summary>
+        /// 启动自动确保内核防护：已加载直接复用；未加载则尝试自动安装+启动，并把
+        /// 真实结果（成功或失败原因）写入 AutoState/AutoDetail，供 UI 红色告警。
+        /// 注意：驱动安装需管理员权限 + x64 测试签名，失败都如实暴露，绝不谎称"已启用"。
+        /// </summary>
+        public static void EnsureKernelProtectionAuto()
+        {
+            if (!AutoEnabled)
+            {
+                AutoState = "Disabled";
+                AutoDetail = "用户已在设置中关闭内核驱动自动加载";
+                return;
+            }
+
+            try
+            {
+                if (IsDriverLoaded())
+                {
+                    AutoState = "Ready";
+                    AutoDetail = "内核驱动已加载，内核级防护就绪";
+                    Shared.Initialize(); // 复用已加载设备句柄
+                    return;
+                }
+
+                // 未加载 → 尝试自动安装（需管理员 + 测试签名）
+                var (ok, output) = InstallAndStartDriver();
+                if (ok && IsDriverLoaded())
+                {
+                    AutoState = "Ready";
+                    AutoDetail = "内核驱动已自动安装并加载";
+                    // 自动下发默认防护开关（进程拦截 + 注册表 + 白名单），与用户手动开启一致
+                    SetKernelProtection("kernel", true);
+                    SetKernelProtection("registry", true);
+                    return;
+                }
+
+                // 失败：区分原因，给出可操作的提示
+                if (!string.IsNullOrEmpty(output) &&
+                    (output.IndexOf("testsigning", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     output.IndexOf("签名", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     output.IndexOf("0x", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    AutoState = "NeedTestSigning";
+                    AutoDetail = "内核驱动未加载：x64 需开启测试签名（管理员运行 bcdedit /set testsigning on 后重启），或为驱动做 WHQL 签名。";
+                }
+                else if (IsAdministrator() == false)
+                {
+                    AutoState = "NeedAdmin";
+                    AutoDetail = "内核驱动未加载：需要管理员权限。请以管理员身份重启程序，或在防护页手动安装。";
+                }
+                else
+                {
+                    AutoState = "Failed";
+                    AutoDetail = "内核驱动自动加载失败：" + (output ?? "未知原因");
+                }
+
+                FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Warning,
+                    "内核防护自动加载未就绪 [" + AutoState + "]：" + AutoDetail);
+            }
+            catch (Exception ex)
+            {
+                AutoState = "Failed";
+                AutoDetail = "内核防护自动加载异常：" + ex.Message;
+                FireAntivirus.Common.LogHelper.Log(FireAntivirus.Common.LogHelper.LogLevel.Error, "内核防护自动加载异常", ex.Message);
+            }
+        }
+
+        private static bool? IsAdministrator()
+        {
+            try
+            {
+                var identity = new System.Security.Principal.WindowsPrincipal(
+                    System.Security.Principal.WindowsIdentity.GetCurrent());
+                return identity.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return null; }
+        }
 
         /// <summary>共享实例（懒加载，复用设备句柄）。</summary>
         public static KernelProtectionInterface Shared => _shared ??= new KernelProtectionInterface();

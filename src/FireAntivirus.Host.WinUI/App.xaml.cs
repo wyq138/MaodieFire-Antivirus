@@ -146,6 +146,12 @@ namespace FireAntivirus.Host.WinUI
 
             // ---- 自动沙箱验证（未签名弱证据文件 → 沙箱运行 + IOA 行为评分，确认恶意才报）----
             FireAntivirus.Engine.Sandbox.AutoSandboxAnalyzer.Enabled = SettingsStore.Current.AutoSandboxEnabled;
+            // 沙箱环境自检（异步）：真实结果写入 SelfCheckState，设置页据此展示"环境就绪/不可用"告警
+            if (SettingsStore.Current.AutoSandboxEnabled)
+                _ = FireAntivirus.Engine.Sandbox.SandboxProvisioner.RunSelfCheckAsync();
+
+            // ---- AI 智能检测总开关（实时防护 + 手动扫描共用判定链，一处设置两条链路同时生效）----
+            FireAntivirus.Engine.AntivirusEngine.AiDetectionEnabled = SettingsStore.Current.AiDetectionEnabled;
 
             // ---- AMSI / 凭据访问 / 防御规避（启动即按设置恢复）----
             FireAntivirus.Engine.Analyzers.AmsiScanner.Enabled = SettingsStore.Current.AmsiEnabled;
@@ -400,6 +406,18 @@ namespace FireAntivirus.Host.WinUI
                         catch (Exception ex) { LogChainWarn("U盘防护启动失败", ex); }
 
                         await Task.Delay(1200);
+
+                        // 内核驱动自动确保：尝试自动安装加载，真实结果写入 AutoState（失败时 UI 红色告警）
+                        try
+                        {
+                            await Task.Run(() => FireAntivirus.Engine.Kernel.KernelProtectionInterface.EnsureKernelProtectionAuto());
+                            var kstate = FireAntivirus.Engine.Kernel.KernelProtectionInterface.AutoState;
+                            if (kstate == "Ready") LogChain("内核驱动已就绪（自动加载）");
+                            else LogChainWarn("内核防护未就绪 [" + kstate + "]", new Exception(
+                                FireAntivirus.Engine.Kernel.KernelProtectionInterface.AutoDetail));
+                        }
+                        catch (Exception ex) { LogChainWarn("内核驱动自动确保异常", ex); }
+
                         try
                         {
                             MainWindow.DispatcherQueue.TryEnqueue(() =>

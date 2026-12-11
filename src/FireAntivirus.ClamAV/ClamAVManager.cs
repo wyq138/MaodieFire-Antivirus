@@ -81,6 +81,8 @@ namespace FireAntivirus.ClamAV
                         _freshclamConfPath = Path.Combine(_clamAVPath, "freshclam.conf");
                         
                         Directory.CreateDirectory(_virusDatabasePath);
+                        // ClamAV 1.4+ 校验 bytecode 签名：缺 certs 目录会导致 CVD 加载失败、静默零检出
+                        try { Directory.CreateDirectory(Path.Combine(_clamAVPath, "certs")); } catch { }
                         
                         _isInitialized = true;
                         _dataManager?.LogInfo($"ClamAV 初始化成功: {_clamAVPath}");
@@ -96,6 +98,7 @@ namespace FireAntivirus.ClamAV
                 _freshclamConfPath = Path.Combine(_clamAVPath, "freshclam.conf");
                 
                 Directory.CreateDirectory(_virusDatabasePath);
+                try { Directory.CreateDirectory(Path.Combine(defaultPath, "certs")); } catch { }
                 _isInitialized = Directory.Exists(defaultPath) && File.Exists(_clamscanPath);
                 
                 if (!_isInitialized)

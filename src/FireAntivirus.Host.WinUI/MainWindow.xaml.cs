@@ -77,6 +77,7 @@ namespace FireAntivirus.Host.WinUI
             "scan" => typeof(ScanPage),
             "protect" => typeof(ProtectPage),
             "quarantine-center" => typeof(QuarantineCenterPage),
+            "submit" => typeof(SubmitPage),
             "security-center" => typeof(SecurityCenterPage),
             "vul" => typeof(VulnerabilityPage),
             "netstat" => typeof(NetstatPage),

@@ -68,11 +68,11 @@
                     <ToggleSwitch x:Name="EntropyTimelineToggle" Header="文件 I/O 熵变时序分析（30 秒窗口内多文档低熵→高熵跃迁，判定勒索加密）" Toggled="Advanced_Toggled"/>
                     <ToggleSwitch x:Name="LineageToggle" Header="进程血缘图 + kill chain（父子链追踪，Office/浏览器→shell→LOLBin 链路识别）" Toggled="Advanced_Toggled"/>
                     <ToggleSwitch x:Name="ChainBlockToggle" Header="高危链路自动阻断（链路证据成立时终止整棵子进程树；系统/安全进程白名单拒杀）" Toggled="Advanced_Toggled"/>
-                    <ToggleSwitch x:Name="SensitiveFlowToggle" Header="敏感数据流污点追踪（Restart Manager 凭据持有者 × 外部 TCP 外连关联）" Toggled="Advanced_Toggled"/>
-                    <ToggleSwitch x:Name="VadScanToggle" Header="VAD 树隐匿内存剥离 + 内存 YARA（匿名可执行内存检测，剥离后落盘用 YARA 规则真实扫描，可 dump 取证）" Toggled="Advanced_Toggled"/>
+                    <ToggleSwitch x:Name="SensitiveFlowToggle" Header="敏感数据流关联分析（周期快照：Restart Manager 凭据持有者 × 当前 TCP 外连；非逐事件实时流追踪）" Toggled="Advanced_Toggled"/>
+                    <ToggleSwitch x:Name="VadScanToggle" Header="VAD 树隐匿内存剥离 + 内存 YARA（匿名可执行内存检测+落盘 YARA 扫描；按周期扫 Office/浏览器/脚本宿主等约 12 类高关注进程，非全系统；读内存需管理员）" Toggled="Advanced_Toggled"/>
                     <ToggleSwitch x:Name="AsrToggle" Header="ASR 攻击面减少规则（Office 子进程/编码脚本/凭据转储/LOLBin 远程载荷/WMI 持久化，命中即链级阻断）" Toggled="Advanced_Toggled"/>
                     <ToggleSwitch x:Name="TimelineToggle" Header="EDR 检测时间线（所有检测点统一 JSONL，支持时间窗口查询与导出取证）" Toggled="Advanced_Toggled"/>
-                    <ToggleSwitch x:Name="EtwToggle" Header="ETW-TI 内核行为遥测（Process/FileIO/NetworkTCPIP/Registry，需管理员；驱动血缘与熵时序的实时来源）" Toggled="Advanced_Toggled"/>
+                    <ToggleSwitch x:Name="EtwToggle" Header="ETW-TI 内核行为遥测（Process/FileIO/NetworkTCPIP/Registry；需管理员，标准用户下自动降级——真实运行态见下方状态栏）" Toggled="Advanced_Toggled"/>
                     <ToggleSwitch x:Name="WfpToggle" Header="WFP 数据包级阻断（恶意进程外连目标 IP 实时出站/入站阻断，10 分钟自动解除）" Toggled="Advanced_Toggled"/>
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Content="导出 EDR 时间线（近 24 小时）" Click="ExportTimeline_Click"/>
@@ -111,6 +111,7 @@
             <Border Style="{StaticResource ModernCard}">
                 <StackPanel Spacing="10">
                     <TextBlock Text="AI 模型（Melix EMBER V3）" FontSize="16" FontWeight="SemiBold"/>
+                    <ToggleSwitch x:Name="AiDetectionToggle" Header="AI 智能检测（EMBER V3 树集成 + 四模型集成，实时防护与手动扫描共用；默认开启作为自动保底）" Toggled="AiDetection_Toggled"/>
                     <TextBlock x:Name="MelixState" Opacity="0.75" TextWrapping="Wrap"/>
                     <TextBlock Opacity="0.6" FontSize="12" TextWrapping="Wrap"
                                Text="样本集训练与阈值校准全部真实执行：CART 随机森林训练 → 验证集混淆矩阵 → 在目标误报率约束下选 TPR 最高的阈值 → 写回模型 JSON（时间戳热更新，无需重启）。恶意样本来自隔离区，良性样本来自 System32 已数字签名二进制。"/>

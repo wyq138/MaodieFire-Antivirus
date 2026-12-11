@@ -94,13 +94,18 @@ namespace FireAntivirus.Host.WinUI.Pages
             WfpToggle.IsOn = SettingsStore.Current.WfpBlockEnabled;
             foreach (var toggle in advancedToggles) toggle.Toggled += Advanced_Toggled;
 
+            // AI 智能检测总开关回填（实时防护 + 手动扫描共用）
+            AiDetectionToggle.Toggled -= AiDetection_Toggled;
+            AiDetectionToggle.IsOn = SettingsStore.Current.AiDetectionEnabled;
+            AiDetectionToggle.Toggled += AiDetection_Toggled;
+
             // AI 模型面板回填
             ModelDatasetBox.Text = SettingsStore.Current.ModelDatasetPath ?? "";
             ModelFprBox.Value = Math.Clamp(
                 SettingsStore.Current.ModelTargetFpr <= 0 ? 0.01 : SettingsStore.Current.ModelTargetFpr,
                 0.001, 0.2);
             RefreshMelixState();
-            ModulesState.Text = $"弹窗拦截: {(_runtimeIsRunning() ? "运行中" : "未启动")} · 家长控制: {(SettingsStore.Current.ParentalControlEnabled ? "已启用" : "未启用")}";
+            RefreshRuntimeState();
         }
 
         private static bool _runtimeIsRunning()
@@ -127,7 +132,9 @@ namespace FireAntivirus.Host.WinUI.Pages
                         {
                             bool ok = await FireAntivirus.Engine.Sandbox.SandboxProvisioner.EnsureConfiguredAsync();
                             DispatcherQueue.TryEnqueue(() =>
-                                ModulesState.Text = "自动沙箱验证: " + (ok ? "环境就绪" : "环境不可用（需安装/分发 Sandboxie 组件）"));
+                                ModulesState.Text = "自动沙箱验证: " + (ok
+                                    ? "环境就绪（Sandboxie + IOA 行为评分真实生效）"
+                                    : "⚠ 沙箱环境不可用：" + FireAntivirus.Engine.Sandbox.SandboxProvisioner.SelfCheckDetail));
                         }
                         catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
                     });
@@ -404,7 +411,20 @@ namespace FireAntivirus.Host.WinUI.Pages
             }
         }
 
-        private void Advanced_Toggled(object sender, RoutedEventArgs e)
+        private void AiDetection_Toggled(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                SettingsStore.Current.AiDetectionEnabled = AiDetectionToggle.IsOn;
+                SettingsStore.Save();
+                // 引擎判定链是静态门控，改一处即同时作用于实时防护与手动扫描，无需重启
+                FireAntivirus.Engine.AntivirusEngine.AiDetectionEnabled = AiDetectionToggle.IsOn;
+                ModulesState.Text = "AI 智能检测（EMBER V3 + 集成学习）: " + (AiDetectionToggle.IsOn ? "已开启（自动保底）" : "已关闭（仅规则/特征引擎生效）");
+            }
+            catch (Exception ex) { ModulesState.Text = "AI 智能检测设置失败: " + ex.Message; }
+        }
+
+        private async void Advanced_Toggled(object sender, RoutedEventArgs e)
         {
             try
             {
@@ -433,17 +453,37 @@ namespace FireAntivirus.Host.WinUI.Pages
                 FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.Enabled = s.EtwEnabled;
                 FireAntivirus.Engine.Analyzers.WfpBlocker.Enabled = s.WfpBlockEnabled;
 
+                // ETW：真实等待启动结果并回显运行态，杜绝"开关开了但没跑起来"
                 if (s.EtwEnabled && !FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.IsRunning)
-                    _ = System.Threading.Tasks.Task.Run(() => FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.Start());
+                    await System.Threading.Tasks.Task.Run(() => FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.Start());
                 else if (!s.EtwEnabled && FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.IsRunning)
                     FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.Stop();
 
                 if (s.WfpBlockEnabled)
-                    _ = System.Threading.Tasks.Task.Run(() => FireAntivirus.Engine.Analyzers.WfpBlocker.ProbeEngine());
+                    await System.Threading.Tasks.Task.Run(() => FireAntivirus.Engine.Analyzers.WfpBlocker.ProbeEngine());
 
-                ModulesState.Text = "高级检测开关已更新并即时生效";
+                RefreshRuntimeState();
             }
             catch (Exception ex) { ModulesState.Text = "高级检测设置失败: " + ex.Message; }
+        }
+
+        /// <summary>
+        /// 汇总各高级检测模块的真实运行态（非开关态），如实回显权限降级/不可用情况。
+        /// </summary>
+        private void RefreshRuntimeState()
+        {
+            var etw = FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.GetStatusText();
+            var amsi = FireAntivirus.Engine.Analyzers.AmsiScanner.IsAvailable
+                ? (FireAntivirus.Engine.Analyzers.AmsiScanner.IsAmsiBypassedInSelf
+                    ? "AMSI: 检测到本进程被绕过（异常）"
+                    : "AMSI: 可用")
+                : "AMSI: 系统接口不可用";
+            var wfp = FireAntivirus.Engine.Analyzers.WfpBlocker.Enabled
+                ? (FireAntivirus.Engine.Analyzers.WfpBlocker.BfeAvailable ? "WFP: 引擎就绪" : "WFP: BFE 不可用（需管理员/服务）")
+                : "WFP: 未启用";
+            var admin = FireAntivirus.Engine.Analyzers.EtwBehaviorCollector.IsAdministrator()
+                ? "权限: 管理员" : "权限: 标准用户（内核级功能降级）";
+            ModulesState.Text = $"{admin}\nETW: {etw}\n{amsi}\n{wfp}";
         }
 
         private void HandleAudit_Toggled(object sender, RoutedEventArgs e)
@@ -894,6 +934,7 @@ namespace FireAntivirus.Host.WinUI.Pages
                     excludedDirs = SettingsStore.Current.ExcludedDirs,
                     watchdogEnabled = SettingsStore.Current.WatchdogEnabled,
                     threatDataUpdateSource = SettingsStore.Current.ThreatDataUpdateSource,
+                    aiDetectionEnabled = SettingsStore.Current.AiDetectionEnabled,
                     quarantineCount = QuarantineStore.ListAll().Count
                 };
                 File.WriteAllText(target, System.Text.Json.JsonSerializer.Serialize(settings, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
@@ -959,6 +1000,11 @@ namespace FireAntivirus.Host.WinUI.Pages
                 {
                     SettingsStore.Current.ThreatDataUpdateSource = us.GetString() ?? "";
                     FireAntivirus.Engine.ThreatDataUpdateService.SetSource(SettingsStore.Current.ThreatDataUpdateSource);
+                }
+                if (doc.TryGetProperty("aiDetectionEnabled", out var ai))
+                {
+                    SettingsStore.Current.AiDetectionEnabled = ai.GetBoolean();
+                    FireAntivirus.Engine.AntivirusEngine.AiDetectionEnabled = SettingsStore.Current.AiDetectionEnabled;
                 }
                 SettingsStore.Save();
                 LoadAll();

@@ -18,7 +18,9 @@ namespace FireAntivirus.Services
         private List<FileSystemWatcher> _fileWatchers;
         private HashSet<string> _monitoredExtensions;
         private HashSet<string> _protectedDirectories;
-        private HashSet<string> _recentlyScannedFiles;
+        // 防抖键：路径 -> 内容指纹（大小+最后写入时间）。仅路径相同不算重复，
+        // 杜绝病毒在同路径替换内容后因防抖被跳过（TOCTOU 绕过）。
+        private Dictionary<string, string> _recentlyScannedFiles;
         private Dictionary<string, FileIntegrityInfo> _fileIntegrityMap;
         private Dictionary<string, FileOperationInfo> _fileOperationTrack;
         private object _scanLock;
@@ -29,7 +31,7 @@ namespace FireAntivirus.Services
             _dataManager = dataManager;
             _antivirusEngine = antivirusEngine;
             _fileWatchers = new List<FileSystemWatcher>();
-            _recentlyScannedFiles = new HashSet<string>();
+            _recentlyScannedFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             _fileIntegrityMap = new Dictionary<string, FileIntegrityInfo>();
             _fileOperationTrack = new Dictionary<string, FileOperationInfo>();
             _scanLock = new object();
@@ -47,6 +49,23 @@ namespace FireAntivirus.Services
                 ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".img",
                 ".ini", ".cfg", ".config", ".reg", ".msi", ".msp", ".mst", ".tmp", ".scr"
             };
+        }
+
+        /// <summary>是否为可执行/脚本类扩展名：此类文件任何大小、任何目录都必须扫描。</summary>
+        private static bool IsExecutableExtension(string extension)
+        {
+            if (string.IsNullOrEmpty(extension)) return false;
+            switch (extension)
+            {
+                case ".exe": case ".dll": case ".sys": case ".scr": case ".com": case ".ocx":
+                case ".cpl": case ".drv": case ".msi": case ".msp": case ".msc": case ".hta":
+                case ".lnk": case ".ps1": case ".bat": case ".cmd": case ".vbs": case ".vbe":
+                case ".js": case ".jse": case ".wsf": case ".wsh": case ".jar": case ".php":
+                case ".py": case ".jsp":
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private void InitializeProtectedDirectories()
@@ -420,44 +439,36 @@ namespace FireAntivirus.Services
         {
             try
             {
-                // 防抖：避免重复扫描同一文件
-                lock (_scanLock)
-                {
-                    if (_recentlyScannedFiles.Contains(filePath))
-                    {
-                        return;
-                    }
-                    _recentlyScannedFiles.Add(filePath);
-                }
-
                 if (!File.Exists(filePath))
                     return;
 
-                // 检查文件大小，避免扫描过大的文件
                 FileInfo fileInfo = new FileInfo(filePath);
-                if (fileInfo.Length > 50 * 1024 * 1024) // 50MB
+
+                // 加固防抖：按"路径+内容指纹"判定重复。旧实现仅按路径，
+                // 病毒在同路径写入恶意载荷后会被防抖直接跳过，形成实时防护盲区。
+                string fingerprint = $"{fileInfo.Length}|{fileInfo.LastWriteTimeUtc.Ticks}";
+                lock (_scanLock)
                 {
-                    // 只记录可执行文件的跳过事件
-                    string extension = Path.GetExtension(filePath).ToLower();
-                    if (extension == ".exe" || extension == ".dll")
-                    {
-                        _dataManager.AddLog(new LogEntry
-                        {
-                            Id = Guid.NewGuid().ToString(),
-                            Time = DateTime.Now,
-                            Type = "LargeFileSkipped",
-                            Message = "跳过大型文件",
-                            Details = $"文件: {filePath}, 大小: {fileInfo.Length / 1024 / 1024}MB"
-                        });
-                    }
+                    if (_recentlyScannedFiles.TryGetValue(filePath, out var prev) && prev == fingerprint)
+                        return;
+                    _recentlyScannedFiles[filePath] = fingerprint;
+                }
+
+                // 加固大文件处理：可执行/脚本类文件即便 >50MB 也必须扫描
+                // （恶意载荷常伪装成大安装包/ISO），仅超大非可执行文件才跳过。
+                string extension = Path.GetExtension(filePath).ToLowerInvariant();
+                bool executable = IsExecutableExtension(extension);
+                if (fileInfo.Length > 50 * 1024 * 1024 && !executable) // 50MB
+                {
                     return;
                 }
 
                 // 检查文件扩展名，优先扫描可执行文件
-                string fileExtension = Path.GetExtension(filePath).ToLower();
+                string fileExtension = Path.GetExtension(filePath).ToLowerInvariant();
                 bool isMonitored = _monitoredExtensions.Contains(fileExtension);
-                
-                if (isMonitored)
+                // 加固：可执行/脚本类扩展名一律扫描，即便不在监控列表内
+                // （.lnk/.hta/.msc/.jar 等同样是常见恶意载体）。
+                if (isMonitored || IsExecutableExtension(fileExtension))
                 {
                     // 只记录可执行文件的扫描事件
                     if (fileExtension == ".exe" || fileExtension == ".dll")
@@ -914,20 +925,18 @@ namespace FireAntivirus.Services
         {
             try
             {
-                // 防抖检查
-                lock (_scanLock)
-                {
-                    if (_recentlyScannedFiles.Contains(filePath))
-                    {
-                        return;
-                    }
-                    _recentlyScannedFiles.Add(filePath);
-                }
-
+                // 防抖检查（按内容指纹，同路径换内容不跳过）
                 if (!File.Exists(filePath))
                     return;
-
                 FileInfo fileInfo = new FileInfo(filePath);
+                string fingerprint = $"{fileInfo.Length}|{fileInfo.LastWriteTimeUtc.Ticks}";
+                lock (_scanLock)
+                {
+                    if (_recentlyScannedFiles.TryGetValue(filePath, out var prev) && prev == fingerprint)
+                        return;
+                    _recentlyScannedFiles[filePath] = fingerprint;
+                }
+
                 
                 // 跳过过大文件
                 if (fileInfo.Length > 50 * 1024 * 1024)

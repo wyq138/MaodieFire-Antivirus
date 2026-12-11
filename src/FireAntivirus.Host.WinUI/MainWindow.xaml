@@ -43,6 +43,11 @@
                         <FontIcon Glyph="&#xE74D;"/>
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem Content="样本上报" Tag="submit">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8A2;"/>
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItemSeparator/>
                 <NavigationViewItem Content="安全中心" Tag="security-center">
                     <NavigationViewItem.Icon>

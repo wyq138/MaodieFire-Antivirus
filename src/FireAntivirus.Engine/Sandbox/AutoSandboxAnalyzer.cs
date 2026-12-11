@@ -188,9 +188,36 @@ namespace FireAntivirus.Engine.Sandbox
             else
             {
                 _recentPaths[filePath] = DateTime.Now;
-                try { WhitelistStore.RememberFile(filePath); } catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
-                VerifiedBenign?.Invoke(filePath);
-                Log($"沙箱验证安全（评分 {score}），已入清白库放行: {filePath}");
+                // 加固：反沙箱样本（强/弱反分析痕迹）在沙箱里"装死"会导致评分偏低，
+                // 若此时写入清白库，等于奖励了最狡猾的木马——下次扫描永久秒过。
+                // 只有"无任何反沙箱痕迹 + 评分未达阈值"才判安全并入清白库。
+                bool evasive = evasion != null && evasion.Level != SandboxEvasionLevel.None;
+                if (evasive)
+                {
+                    // 强反沙箱本身即高危信号：即便 IOA 评分不足，也生成一条高置信弱证据，
+                    // 交主判定链走共识/二次沙箱，绝不放行、绝不入白名单。
+                    var evasiveResult = new ScanResult
+                    {
+                        FilePath = filePath,
+                        IsInfected = true,
+                        ThreatName = "Sandbox.Evasion." + evasion.Level,
+                        ThreatType = "Behavior",
+                        Severity = evasion.Level == SandboxEvasionLevel.Strong ? "High" : "Medium",
+                        Confidence = evasion.Level == SandboxEvasionLevel.Strong ? 0.85 : 0.7,
+                        DetectionMethod = "Sandbox-Evasion",
+                        DetectionTime = DateTime.Now,
+                        AdditionalInfo = $"样本含反沙箱/反分析痕迹（{evasion.Level}，评分 {evasion.Score}），" +
+                                         $"沙箱行为评分仅 {score}，疑似装死；不加入清白库"
+                    };
+                    ThreatConfirmed?.Invoke(evasiveResult);
+                    Log($"反沙箱样本不放行（装死嫌疑）: {filePath}（反分析 {evasion.Level}，IOA {score}）");
+                }
+                else
+                {
+                    try { WhitelistStore.RememberFile(filePath); } catch (Exception ex) { System.Diagnostics.Trace.WriteLine("FA-suppressed: " + ex.Message); }
+                    VerifiedBenign?.Invoke(filePath);
+                    Log($"沙箱验证安全（评分 {score}，无反沙箱痕迹），已入清白库放行: {filePath}");
+                }
             }
         }
 
