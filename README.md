@@ -23,7 +23,7 @@
 | ClamAV 引擎 | 集成 ClamAV（freshclam 特征库更新 / libclamav 扫描核心） |
 | YARA 规则引擎 | YARA 规则扫描（YARA-X 扫描器可选接入，二进制运行时自备），叠加 LMD 规则集；社区规则降级为弱证据防误报 |
 | PE 结构解析 | 导入表 / 节区 / 熵 / 数字签名证书链完整验证（有效期 + 链 + 吊销） |
-| EMBER V3 机器学习 | 2568 维特征 CART 随机森林集成，按目标误报率校准阈值（模型经 MelixTrainer 本地训练生成，支持热更新） |
+| EMBER V3 机器学习 | 官方 EMBER2024_PE 模型（500 树 / 2568 维）嵌入 DLL 离线可用 + Thrember 逐位对齐特征 + LightGBM 纯 C# 推理，官方 FPR=1% 校准阈值 0.689297；另有内置 Melix 专家树并行投票 |
 | 四模型集成推理 | 独立 ML 项目，四模型投票并入扫描主判定链（模型文件就位后生效） |
 | 模糊哈希聚类 | ssdeep + TLSH 相似度聚类，识别变种与同族样本 |
 | 文件 I/O 熵变时序 | 运行期文件熵变化时序分析，识别加壳/加密行为 |
@@ -127,7 +127,7 @@ msbuild FireAntivirusKrn.vcxproj /p:Configuration=Release /p:Platform=x64 /p:Tar
 
 - `Sandbox\`（Sandboxie 组件）：出于许可证原因仓库不含二进制，构建后从本机 Sandboxie-Plus 安装目录拷贝 `Start.exe / SbieIni.exe / SbieDll.dll / SbieSvc.exe` 等核心文件至输出目录 `Sandbox\`，或直接依赖系统安装路径。
 - `tools\yara-x.exe`：YARA-X 扫描器二进制，运行时自动下载或自备放入输出目录。
-- `ML\model_*.bin / melix_ember.json`：EMBER V3 模型由 `MelixTrainer` 本地训练生成，支持运行期热更新。
+- `ML\model_*.bin / melix_ember.json`：可选的四模型 / Melix 在线模型，由 `MelixTrainer` 本地训练生成，支持运行期热更新；**官方 EMBER2024_PE 模型已嵌入主 DLL，无需外部文件、离线即用**。
 
 ### 驱动签名与部署（需自备代码签名证书）
 

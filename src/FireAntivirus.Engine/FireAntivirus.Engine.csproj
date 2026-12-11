@@ -30,5 +30,7 @@
     <None Update="ThreatData\**\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="KnowledgeBase\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Strings\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 官方 EMBER2024_PE 树模型嵌入 DLL：随程序分发，零外部依赖，离线可用 -->
+    <EmbeddedResource Include="Models\EMBER2024_PE.model" LogicalName="FireAntivirus.EMBER2024_PE.model" />
   </ItemGroup>
 </Project>

@@ -32,8 +32,10 @@
 
 ## 四、AI 检测（EMBER V3 2568 维）
 
-- 移植官方 `EMBER2024_PE.model`（LightGBM v4 明文树，500 树，2568 维）到**纯 C# 内置推理**（`LightGbmModel.cs` + `SklearnHash.cs` + `Thrember*` 特征提取），不依赖 Python/ONNX，无特征对齐问题。
-- 单固定样本 **12/12 段特征与官方 Python 逐位对齐**，推理 score 误差 0。
+- **官方模型真正入库并接入**：`EMBER2024_PE.model`（LightGBM v4 明文树，500 树，2568 维，3.6M）作为**嵌入资源编译进 DLL**，随程序分发、离线可用（此前仅在 `ml_models/` 验证用且被排除，从未接进扫描链）。
+- **纯 C# 端到端推理**：`LightGbmModel.cs`（逐位复现 LightGBM 决策语义）+ `SklearnHash.cs` + `Thrember*` 特征提取（逐位对齐官方 thrember features.py）+ 官方校准阈值 `0.689297`（FPR=1%）。不依赖 Python/ONNX/外部文件。
+- 单固定样本 **2568/2568 维特征与官方 Python 逐位对齐**（float32 位模式完全一致）。
+- **修复重大推理 bug**：`MissingType` 枚举值曾按 `{Zero=0,NaN=1}` 解释，而 LightGBM 官方为 `{None=0,Zero=1,NaN=2}`（`include/LightGBM/bin.h`），导致 `decision_type=2`(None) 的 0 值被误当缺失走默认分支，含零样本大规模误判（全零向量 score 0.46→1.0）。修正后：零向量/随机向量 score 与 Python **误差 0**，500/500 树叶子号完全一致。
 - 新增独立总开关 `AiDetectionEnabled`（默认开 = 自动保底），门控 EMBER 树集成 + 四模型 ML 两个通道；实时防护与手动扫描共用 `ScanFileCore()`，一处开关同时生效。
 - 设置页 AI 模型卡片加开关，即时生效、持久化、备份导入导出同步。
 
@@ -83,11 +85,11 @@
 - 编译：所有改动 **Release + x64，0 错误**（WinUI 3 主机为主方案；WPF 项目已弃用不编译）。
 - 引擎自测：PASS=5 / FAIL=0（播种/EICAR 在库/正常文件不误报/特征库权威判定/缓存内容寻址）。
 - ClamAV 真样本：EICAR .exe/.bin 2/2 检出，正常文件 4/4 零误报。
-- EMBER：单样本 12/12 段逐位对齐，推理 score 误差 0。
+- EMBER：2568/2568 维特征逐位对齐（位模式级）；零向量 0.460177714 / 随机向量 0.990237743 与 Python 官方 score 误差 0；500/500 树叶子号一致。
 - 实时防护弹窗：防护页提供「自检·已知样本 / 变种样本 / 勒索行为 / 全套」入口，**最终以虚拟机实点为准**（当前环境不允许投放/运行真实样本）。
 - 邮件通道：代码为真实 `SmtpClient` 调用，能否发出以你在软件内点「发送测试邮件」为准。
 
 ## 隐私与安全说明
 
 - 源码、配置、日志中均无 GitHub token / QQ 邮箱授权码明文。
-- 病毒库（108M）、第三方 EMBER 模型（13M）及临时验证目录均已排除，不入库。
+- 病毒库（108M）、训练验证样本与临时验证目录均已排除，不入库；官方 EMBER 模型（3.6M）作为 DLL 嵌入资源随源码分发。

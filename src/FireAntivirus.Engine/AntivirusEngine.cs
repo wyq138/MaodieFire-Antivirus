@@ -660,6 +660,41 @@ namespace FireAntivirus.Engine
                     }
                 }
 
+                // 官方 EMBER2024_PE 树模型（500 树 / 2568 维，嵌入 DLL，离线可用）：
+                //   与内置 Melix 专家树并列，特征用逐位对齐官方的 ThremberFeatureExtractor，
+                //   阈值用官方 FPR=1% 校准点 0.689297；命中作弱证据进入共识，受 AiDetectionEnabled 门控。
+                if (AiDetectionEnabled &&
+                    FireAntivirus.Engine.Analyzers.ScriptMacroAnalyzer.IsMlCandidateExt(filePath) &&
+                    FireAntivirus.Engine.Analyzers.OfficialEmberClassifier.IsAvailable)
+                {
+                    try
+                    {
+                        var fi4 = new FileInfo(filePath);
+                        if (fi4.Exists && fi4.Length > 0 && fi4.Length <= 8L * 1024 * 1024 &&
+                            FireAntivirus.Engine.Analyzers.OfficialEmberClassifier.TryPredictProbability(filePath, out double emberProb) &&
+                            emberProb >= FireAntivirus.Engine.Analyzers.OfficialEmberClassifier.OfficialThreshold)
+                        {
+                            weakHits.Add(new ScanResult
+                            {
+                                FilePath = filePath,
+                                IsInfected = true,
+                                ThreatName = "EMBER2024.Official.TreeModel",
+                                ThreatType = "ML-Classified",
+                                Severity = emberProb >= 0.9 ? "High" : "Medium",
+                                Confidence = Math.Min(0.92, emberProb),
+                                DetectionMethod = "EMBER2024-Official",
+                                DetectionTime = DateTime.Now,
+                                AdditionalInfo = $"官方 EMBER2024_PE 恶意概率 {emberProb:P1}（阈值 {FireAntivirus.Engine.Analyzers.OfficialEmberClassifier.OfficialThreshold:F4}，" +
+                                                 $"{FireAntivirus.Engine.Analyzers.OfficialEmberClassifier.TreeCount} 棵树 / 2568 维逐位对齐特征）"
+                            });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogHelper.Log(LogHelper.LogLevel.Warning, "官方 EMBER 推理失败（跳过该票）", filePath + ": " + ex.Message);
+                    }
+                }
+
                 // ssdeep + LSH 模糊哈希聚类（同家族/变种识别，实时防护与全盘扫描共用本判定链）：
                 //   ≥95 视为与已确认恶意样本同族（强证据，直接判定）；
                 //   85-94 作为高置信弱证据参与 ≥3 源共识。

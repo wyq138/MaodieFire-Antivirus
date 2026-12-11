@@ -18,7 +18,13 @@ namespace FireAntivirus.Engine.Analyzers
     {
         private const int KCategoricalMask = 1;
         private const int KDefaultLeftMask = 2;
-        private const double KZeroThreshold = 1e-35; // 与 EMBER 模型阈值里大量 1e-35 对应的零判定阈值
+        private const double KZeroThreshold = 1e-35; // LightGBM kZeroThreshold
+        // LightGBM 官方 enum MissingType { None = 0, Zero = 1, NaN = 2 }（见 include/LightGBM/bin.h）。
+        // 此前误按 { Zero=0, NaN=1 } 解释，导致 dt=2(None) 的 0 值被当缺失走默认分支，
+        // 全零/含零样本大规模误判（score 0.46→1.0），是多棵树叶号与官方不符的根因。
+        private const int MissingNone = 0;
+        private const int MissingZero = 1;
+        private const int MissingNaN = 2;
 
         public int FeatureCount { get; private set; }
         public int TreeCount => _trees.Count;
@@ -76,12 +82,13 @@ namespace FireAntivirus.Engine.Analyzers
             {
                 int dt = DecisionType[node];
                 int missingType = (dt >> 2) & 3;
-                if (double.IsNaN(fval) && missingType != 1) // MissingType::NaN = 1
+                // 官方 tree.h: if isnan(fval) && missing_type != NaN, fval = 0.0f
+                if (double.IsNaN(fval) && missingType != MissingNaN)
                     fval = 0.0;
 
                 bool isMissing =
-                    (missingType == 0 && fval >= -KZeroThreshold && fval <= KZeroThreshold) || // MissingType::Zero = 0
-                    (missingType == 1 && double.IsNaN(fval));
+                    (missingType == MissingZero && fval >= -KZeroThreshold && fval <= KZeroThreshold) ||
+                    (missingType == MissingNaN && double.IsNaN(fval));
 
                 if (isMissing)
                     return (dt & KDefaultLeftMask) != 0 ? LeftChild[node] : RightChild[node];
@@ -116,9 +123,18 @@ namespace FireAntivirus.Engine.Analyzers
         public static LightGbmModel Load(string modelPath)
         {
             if (!File.Exists(modelPath)) throw new FileNotFoundException("LightGBM 模型不存在", modelPath);
+            using var stream = File.OpenRead(modelPath);
+            return Load(stream);
+        }
+
+        /// <summary>从流加载（支持嵌入资源，无需落盘）。</summary>
+        public static LightGbmModel Load(Stream stream)
+        {
             var model = new LightGbmModel();
             DecisionTree? cur = null;
-            foreach (var raw in File.ReadLines(modelPath))
+            using var reader = new StreamReader(stream);
+            string? raw;
+            while ((raw = reader.ReadLine()) != null)
             {
                 var line = raw.Trim();
                 if (line.Length == 0) continue;
